@@ -143,3 +143,29 @@ func TestHookMergeGateRetireNeedsHookAgent(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
 }
+
+// A merge hook registered without --agent has no identity for the retirement check: AGENT_JOBS_AGENT it
+// inherits from the session's environment does not stand in for the registration flag, so the
+// owner-word form is refused and the refusal names the registration. With the flag the same command
+// passes, whatever the environment says.
+func TestHookMergeGateRetireNeedsRegisteredAgent(t *testing.T) {
+	t.Setenv("AGENT_JOBS_HOME", t.TempDir())
+	t.Setenv("AGENT_JOBS_AGENT", "test")
+	dir := t.TempDir()
+	cmd := `agent-jobs gate retire --agent test --owner-word "85630: retire it" /srv/repo`
+	run := func(args ...string) (int, string) {
+		var out, errb bytes.Buffer
+		code := runHook(append([]string{"merge-gate"}, args...), strings.NewReader(bashEvent(dir, cmd)), &out, &errb, open)
+		return code, errb.String()
+	}
+	if code, errs := run(); code != 2 || !strings.Contains(errs, "registered without --agent") {
+		t.Errorf("no --agent, AGENT_JOBS_AGENT=test: exit %d, stderr %q", code, errs)
+	}
+	if code, errs := run("--agent", "test"); code != 0 || errs != "" {
+		t.Errorf("--agent test: exit %d, stderr %q", code, errs)
+	}
+	t.Setenv("AGENT_JOBS_AGENT", "other")
+	if code, errs := run("--agent=test"); code != 0 || errs != "" {
+		t.Errorf("--agent=test, AGENT_JOBS_AGENT=other: exit %d, stderr %q", code, errs)
+	}
+}

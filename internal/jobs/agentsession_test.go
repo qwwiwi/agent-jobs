@@ -3,30 +3,40 @@ package jobs
 import (
 	"fmt"
 	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
-// fakeProcTree writes a /proc of the processes given as pid -> {ppid, comm, argv…} and points procRoot at it.
+// fakeProcTable makes procs the process table the session detection reads (readAgentProc), on any OS.
+func fakeProcTable(t *testing.T, procs map[int]agentProc) {
+	t.Helper()
+	old := readAgentProc
+	readAgentProc = func(pid int) (agentProc, error) {
+		p, ok := procs[pid]
+		if !ok {
+			return agentProc{}, fmt.Errorf("pid %d: no such process", pid)
+		}
+		return p, nil
+	}
+	t.Cleanup(func() { readAgentProc = old })
+}
+
+// fakeProcTree is fakeProcTable of processes given as pid -> {ppid, kernel name, argv…}, each with the
+// working directory /work/of/<pid>.
 func fakeProcTree(t *testing.T, procs map[int][]string) {
 	t.Helper()
-	root := t.TempDir()
+	table := map[int]agentProc{}
 	for pid, p := range procs {
-		dir := filepath.Join(root, fmt.Sprint(pid))
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		ppid, err := strconv.Atoi(p[0])
+		if err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(dir, "stat"), []byte(fmt.Sprintf("%d (%s) S %s %d %d 0 -1", pid, p[1], p[0], pid, pid)), 0o644)
-		writeFile(t, filepath.Join(dir, "comm"), []byte(p[1]+"\n"), 0o644)
-		writeFile(t, filepath.Join(dir, "cmdline"), []byte(strings.Join(p[2:], "\x00")+"\x00"), 0o644)
-		if err := os.Symlink("/work/of/"+fmt.Sprint(pid), filepath.Join(dir, "cwd")); err != nil {
-			t.Fatal(err)
-		}
+		table[pid] = agentProc{ppid: ppid, names: []string{p[1]}, argv: p[2:], cwd: "/work/of/" + fmt.Sprint(pid)}
 	}
-	old := procRoot
-	procRoot = root
-	t.Cleanup(func() { procRoot = old })
+	fakeProcTable(t, table)
 }
 
 // An agent session is found in the process ancestry: the nearest ancestor that is an agent runtime
@@ -67,7 +77,7 @@ func TestAgentSessionFromAncestry(t *testing.T) {
 	if s, ok := agentSessionFrom(60); ok {
 		t.Errorf("an outer session counted: %+v", s)
 	}
-	if got := agentRuntimeAncestors(60); len(got) != 1 || got[0] != 40 {
+	if got := agentRuntimeAncestors(60); len(got) != 1 || got[0].pid != 40 {
 		t.Errorf("ancestors: %v", got)
 	}
 }
@@ -112,5 +122,108 @@ func TestAgentSessionRecord(t *testing.T) {
 	}
 	if got := (AgentSession{}).Record(); got != "" {
 		t.Fatalf("no session: %q", got)
+	}
+}
+
+// The walk reads what any platform's process table gives, also the little macOS gives: a kernel name
+// that is not the runtime's (a versioned binary) beside an executable path that is, a process whose
+// arguments cannot be read (another user's, a zombie) and is known by its kernel name alone, and an
+// ancestor that cannot be read at all, where the walk ends. A table that loops does not hang it.
+func TestAgentSessionFromSparseProcessTable(t *testing.T) {
+	fakeProcTable(t, map[int]agentProc{
+		20:  {ppid: 1, names: []string{"login"}},
+		30:  {ppid: 20, names: []string{"2.1.30", "/Users/u/.local/bin/claude"}, argv: []string{"claude"}},
+		40:  {ppid: 30, names: []string{"zsh"}, argv: []string{"/bin/zsh", "-c", "agent-jobs gate retire /r"}},
+		50:  {ppid: 20, names: []string{"codex"}},
+		60:  {ppid: 50, names: []string{"zsh"}},
+		70:  {ppid: 20, names: []string{"node", "/opt/homebrew/bin/node"}, argv: []string{"node", "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"}},
+		80:  {ppid: 70, names: []string{"sh"}},
+		90:  {ppid: 20, names: []string{"zsh"}, argv: []string{"-zsh"}},
+		95:  {ppid: 12345, names: []string{"zsh"}},
+		100: {ppid: 101, names: []string{"a"}},
+		101: {ppid: 100, names: []string{"b"}},
+	})
+	for pid, want := range map[int]string{40: "claude:30", 60: "codex:50", 80: "codex:70"} {
+		s, ok := agentSessionFrom(pid)
+		if got := fmt.Sprintf("%s:%d", s.Runtime, s.PID); !ok || got != want || s.Via != "process ancestry" || s.Cwd != "" {
+			t.Errorf("pid %d: %+v %v, want %s", pid, s, ok, want)
+		}
+	}
+	for _, pid := range []int{90, 95, 100, 20} {
+		if s, ok := agentSessionFrom(pid); ok {
+			t.Errorf("pid %d: a session where there is none: %+v", pid, s)
+		}
+	}
+}
+
+// DetectAgentSession reads the process table on every platform that has one (not Linux alone): a
+// process below an agent runtime whose environment carries no marker is inside its session, by its
+// ancestry or, re-parented away, by its session leader.
+func TestDetectAgentSessionByProcessTableWithoutMarker(t *testing.T) {
+	for _, name := range AgentSessionEnvNames() {
+		if os.Getenv(name) != "" {
+			t.Fatalf("%s is set (TestMain clears the markers)", name)
+		}
+	}
+	ppid := os.Getppid()
+	fakeProcTable(t, map[int]agentProc{
+		ppid: {ppid: 4001, names: []string{"zsh"}},
+		4001: {ppid: 4000, names: []string{"env"}},
+		4000: {ppid: 1, names: []string{"claude"}, cwd: "/Users/u/proj"},
+	})
+	s, ok := DetectAgentSession()
+	if !ok || s.Runtime != "claude" || s.PID != 4000 || s.Via != "process ancestry" || s.Cwd != "/Users/u/proj" {
+		t.Fatalf("below a runtime, no marker: %+v %v", s, ok)
+	}
+	sid, err := unix.Getsid(0)
+	if err != nil || sid <= 1 || sid == os.Getpid() || sid == ppid {
+		t.Skipf("the session leader case needs a leader that is neither this process nor its parent (sid %d, %v)", sid, err)
+	}
+	fakeProcTable(t, map[int]agentProc{
+		ppid: {ppid: 1, names: []string{"zsh"}},
+		sid:  {ppid: 1, names: []string{"codex"}},
+	})
+	if s, ok := DetectAgentSession(); !ok || s.Runtime != "codex" || s.PID != sid || s.Via != "session leader" {
+		t.Fatalf("re-parented, the leader is a runtime: %+v %v", s, ok)
+	}
+	fakeProcTable(t, map[int]agentProc{ppid: {ppid: 1, names: []string{"zsh"}}, sid: {ppid: 1, names: []string{"zsh"}}})
+	if s, ok := DetectAgentSession(); ok {
+		t.Fatalf("no runtime in the table, no marker: %+v", s)
+	}
+}
+
+// What sysctl tells of a macOS process becomes a process table entry: the kernel name, the executable
+// path and argv of kern.procargs2; a buffer that cannot be read (another user's process) leaves the
+// kernel name and the parent.
+func TestSysctlAgentProc(t *testing.T) {
+	buf := []byte{2, 0, 0, 0}
+	buf = append(buf, "/Users/u/.local/bin/claude\x00\x00\x00\x00claude\x00--resume\x00HOME=/Users/u\x00\x00"...)
+	p := sysctlAgentProc(77, "2.1.30", buf)
+	if p.ppid != 77 || fmt.Sprint(p.names) != "[2.1.30 /Users/u/.local/bin/claude]" || fmt.Sprint(p.argv) != "[claude --resume]" || p.cwd != "" {
+		t.Fatalf("%+v", p)
+	}
+	if got := agentRuntimeIn(p); got != "claude" {
+		t.Fatalf("runtime %q", got)
+	}
+	for _, bad := range [][]byte{nil, {1, 0}, {9, 0, 0, 0, 'x'}} {
+		if p := sysctlAgentProc(77, "codex", bad); p.ppid != 77 || fmt.Sprint(p.names) != "[codex]" || len(p.argv) != 0 {
+			t.Fatalf("%q: %+v", bad, p)
+		}
+	}
+}
+
+// The refusal of a session known by its environment alone says the terminal may be the owner's own
+// that inherited the marker, and names the way out; a session found in the process table gets no such
+// hint.
+func TestAgentSessionRefusalNamesInheritedMarker(t *testing.T) {
+	env := AgentSessionRefusal(AgentSession{Runtime: "claude", Via: "environment CLAUDECODE"}, "the plain form is the owner's.").Error()
+	for _, want := range []string{"environment CLAUDECODE", "the plain form is the owner's.", "inherited the marker", "tmux", "fresh login"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("no %q in %q", want, env)
+		}
+	}
+	tree := AgentSessionRefusal(AgentSession{Runtime: "claude", PID: 40, Via: "process ancestry"}, "x").Error()
+	if strings.Contains(tree, "inherited") {
+		t.Errorf("a session found in the process table: %q", tree)
 	}
 }

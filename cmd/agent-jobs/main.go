@@ -1791,6 +1791,10 @@ func cmdReleaseCheck(args []string) error {
 	return nil
 }
 
+// agentSession reports the agent session this process runs in (jobs.DetectAgentSession); a variable so
+// the in-process tests, which run inside whatever runs the suite, can stand in for it.
+var agentSession = jobs.DetectAgentSession
+
 // cmdGateRetire is `agent-jobs gate retire --agent A [--owner-word "<message id>: <verbatim quote>"]
 // REPO`: it takes a repository out of the merge gate (a moved or deleted work tree, a repository no
 // longer worked on). It is a CLI command only: no MCP tool reaches it and inside a job the CLI refuses
@@ -1804,10 +1808,6 @@ func cmdReleaseCheck(args []string) error {
 // sees. Inside an agent session (jobs.DetectAgentSession: the process tree, then the environment) the
 // plain form is refused, and the owner-word form needs --agent written out (AGENT_JOBS_AGENT is not read:
 // the session names the agent it acts as). So nothing a session runs is recorded as the owner's.
-// agentSession reports the agent session this process runs in (jobs.DetectAgentSession); a variable so
-// the in-process tests, which run inside whatever runs the suite, can stand in for it.
-var agentSession = jobs.DetectAgentSession
-
 func cmdGateRetire(args []string) error {
 	a, err := jobs.ParseGateRetireArgs(args)
 	if err != nil {
@@ -2550,10 +2550,16 @@ func mergeGateHook(args []string, stdin io.Reader, stdout, stderr io.Writer, ope
 		return block(jobs.MergeGatePrefix + "unreadable hook input (" + jobs.Printable(err.Error(), 200) + ")")
 	}
 	if in.ToolName == "Bash" {
-		// The session's own agent is the one this hook is registered for; a misconfigured hook has none.
-		own := *agent
-		if flagErr != nil {
-			own = ""
+		// The session's own agent is the one this hook is registered for, by the --agent flag of the
+		// registration alone: AGENT_JOBS_AGENT is inherited from the session, which could set it, so it is no
+		// identity here (the rest of the hook still reads it). A misconfigured hook has none.
+		own := ""
+		if flagErr == nil {
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "agent" {
+					own = f.Value.String()
+				}
+			})
 		}
 		if r := jobs.RetireRefusal(in.Command, own); r != "" {
 			return block(r)
