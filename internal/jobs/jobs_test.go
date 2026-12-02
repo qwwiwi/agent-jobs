@@ -391,6 +391,9 @@ func TestMain(m *testing.M) {
 	// The wrapper (session, scope) of that job is not counted either: in process here, and in the binary
 	// under test through the test-only hook of the agentjobs_testhooks build (outer_testhooks.go).
 	ignoreOuterJob()
+	// Nor is the agent session this suite runs in (an agent working on this repository) an agent session
+	// to the code under test: its runtime processes are outer, its environment markers are dropped.
+	ignoreOuterAgentSession()
 	// The child of TestStartedDaemonNeverOutlivesItsTest runs the binary its parent built.
 	if bin := os.Getenv(ownedHelperEnv); bin != "" {
 		selfBin = bin
@@ -440,6 +443,25 @@ func ignoreOuterJob() {
 }
 
 const outerWrapperEnv = "AGENT_JOBS_TEST_OUTER_WRAPPER"
+
+// ignoreOuterAgentSession records the agent runtime processes this test process descends from as outer
+// (in process and, through outerSessionEnv, in the hooked binary under test) and clears the session's
+// environment markers.
+func ignoreOuterAgentSession() {
+	var pids []string
+	for _, pid := range AgentRuntimeAncestors() {
+		outerAgentSessions = append(outerAgentSessions, pid)
+		pids = append(pids, fmt.Sprint(pid))
+	}
+	if len(pids) > 0 {
+		_ = os.Setenv(outerSessionEnv, strings.Join(pids, ","))
+	}
+	for _, name := range AgentSessionEnvNames() {
+		_ = os.Unsetenv(name)
+	}
+}
+
+const outerSessionEnv = "AGENT_JOBS_TEST_OUTER_SESSION"
 
 func newManager(t *testing.T) *Manager {
 	t.Helper()

@@ -74,6 +74,8 @@ func TestGateRunAllowedInsideJob(t *testing.T) {
 		args []string
 	}{
 		{"gate", []string{"retire", "--pr", "1"}},
+		{"gate", []string{"retire", "--agent", "test", "/srv/repo"}},
+		{"gate", []string{"retire", "--agent", "test", "--owner-word", "85630: retire it", "/srv/repo"}},
 		{"gate", nil},
 		{"gate", []string{"--head", "HEAD", "run"}},
 		{"start", []string{"--title", "t"}},

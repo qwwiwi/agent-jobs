@@ -114,7 +114,7 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			"and merge_gate: each repository with a stored checklist approval as gated, void, retired or shipped (release_check passed " +
 			"on a sha now on origin's default branch: merges are not gated until a new approval); a retired one carries retirement, " +
 			"the audit record: by owner (his terminal) or by agent with the agent, the owner's message_id and quote as the agent " +
-			"stated them, when, and the retired approval's checklist id, version and hash. " +
+			"stated them, session (the agent session the command ran in, as the CLI found it), when, and the retired approval's checklist id, version and hash. " +
 			"ok=false lists the problems.",
 	}, func(_ context.Context, _ *sdk.CallToolRequest, _ SystemDoctorInput) (*sdk.CallToolResult, SystemDoctorOutput, error) {
 		m := d.Manager

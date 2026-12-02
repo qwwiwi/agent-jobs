@@ -29,21 +29,36 @@ func TestParseOwnerWord(t *testing.T) {
 	}
 }
 
+// A line break or any other control character anywhere in the word is refused before the word is
+// trimmed: a word that ends in a newline is not "one line of the owner's message".
+func TestParseOwnerWordRefusesLineBreaksBeforeTrimming(t *testing.T) {
+	for _, in := range []string{"7: approve\n", "\n7: approve", "7: approve\r\n", "7: approve\r", "7\n: approve", "7:\napprove",
+		"7: approve\t", "\t7: approve", "7: approve ", "7: approve ", "\u00857: approve", "7: approve\x00",
+		"7: approve\v", "7: approve\f"} {
+		if got, err := ParseOwnerWord(in); err == nil {
+			t.Errorf("%q accepted: %+v", in, got)
+		}
+	}
+	if got, err := ParseOwnerWord("  7 :  approve it  "); err != nil || got != (OwnerWord{MessageID: "7", Quote: "approve it"}) {
+		t.Fatalf("spaces around the word: %+v %v", got, err)
+	}
+}
+
 // RetireRefusal: the plain form is refused and names the owner-word form; the owner-word form passes
 // only as a literal top-level command; a command that runs no retire is not its business.
 func TestRetireRefusalOwnerWord(t *testing.T) {
-	plain := RetireRefusal("agent-jobs gate retire --agent a /r")
+	plain := RetireRefusal("agent-jobs gate retire --agent a /r", "a")
 	if !strings.HasPrefix(plain, MergeGatePrefix) || !strings.Contains(plain, "--owner-word") {
 		t.Fatalf("plain: %q", plain)
 	}
-	if r := RetireRefusal(`agent-jobs gate retire --agent a --owner-word "5: retire it" /r`); r != "" {
+	if r := RetireRefusal(`agent-jobs gate retire --agent a --owner-word "5: retire it" /r`, "a"); r != "" {
 		t.Fatalf("owner word: %q", r)
 	}
-	if r := RetireRefusal(`agent-jobs gate retire --agent a --owner-word "5: retire it" /r ` + strings.Repeat("#", 70<<10)); r == "" {
+	if r := RetireRefusal(`agent-jobs gate retire --agent a --owner-word "5: retire it" /r `+strings.Repeat("#", 70<<10), "a"); r == "" {
 		t.Fatal("a command longer than the reader's limit passed")
 	}
 	for _, c := range []string{"echo agent-jobs gate retire", "agent-jobs gate release-check --agent a --repo /r --sha x", "gh pr merge 5"} {
-		if r := RetireRefusal(c); r != "" {
+		if r := RetireRefusal(c, "a"); r != "" {
 			t.Errorf("%q: %q", c, r)
 		}
 	}
@@ -59,7 +74,7 @@ func TestMergeGateRetireOnOwnerWord(t *testing.T) {
 	if err != nil || len(views) != 1 || views[0].State != MergeGateGated || views[0].Retirement != nil {
 		t.Fatalf("gated: %+v %v", views, err)
 	}
-	if _, err := m.RetireGateOnOwnerWord(repo, OwnerWord{MessageID: "85630", Quote: ""}); err == nil {
+	if _, err := m.RetireGateOnOwnerWord(repo, OwnerWord{MessageID: "85630", Quote: ""}, AgentSession{}); err == nil {
 		t.Fatal("an empty quote retired")
 	}
 	if r := gateAnswer(t, m, repo, "gh pr merge 5", ""); !strings.Contains(r, "without --match-head-commit") {
@@ -70,7 +85,7 @@ func TestMergeGateRetireOnOwnerWord(t *testing.T) {
 		t.Fatal(err)
 	}
 	const quote = "Нет, ты должен сам уметь снимать"
-	if got, err := m.RetireGateOnOwnerWord(repo, OwnerWord{MessageID: "85630", Quote: quote}); err != nil || got != main {
+	if got, err := m.RetireGateOnOwnerWord(repo, OwnerWord{MessageID: "85630", Quote: quote}, AgentSession{Runtime: "claude", PID: 7, Via: "process ancestry"}); err != nil || got != main {
 		t.Fatalf("retire: %q %v", got, err)
 	}
 	if r := gateAnswer(t, m, repo, "gh pr merge 5", ""); r != "" {
@@ -82,11 +97,12 @@ func TestMergeGateRetireOnOwnerWord(t *testing.T) {
 	}
 	rt := *views[0].Retirement
 	if rt.By != store.RetiredByAgent || rt.Agent != m.Agent || rt.MessageID != "85630" || rt.Quote != quote ||
-		rt.ChecklistID != last.ChecklistID || rt.Version != last.Version || rt.ChecklistSHA256 != last.ChecklistSHA256 || rt.At == "" {
+		rt.Session != "claude pid 7 (process ancestry)" || rt.ChecklistID != last.ChecklistID || rt.Version != last.Version || rt.ChecklistSHA256 != last.ChecklistSHA256 || rt.At == "" {
 		t.Fatalf("retirement: %+v (approval %+v)", rt, last)
 	}
 	text := MergeGateText(views[0])
-	for _, want := range []string{"retired", "agent " + m.Agent, "owner's word", "85630", quote, "a new approval gates it again"} {
+	for _, want := range []string{"retired", "agent " + m.Agent, "owner's word", "85630", quote, "a new approval gates it again", "session claude pid 7",
+		"checklist hash " + shortHash(last.ChecklistSHA256)} {
 		if !strings.Contains(text, want) {
 			t.Errorf("text %q lacks %q", text, want)
 		}
@@ -111,7 +127,8 @@ func TestMergeGateRetireOnOwnerWord(t *testing.T) {
 	if err != nil || len(views) != 1 || views[0].Retirement == nil || views[0].Retirement.By != store.RetiredByOwner {
 		t.Fatalf("owner retire: %+v %v", views, err)
 	}
-	if text := MergeGateText(views[0]); !strings.Contains(text, "retired (by the owner; a new approval gates it again)") {
+	if text := MergeGateText(views[0]); !strings.Contains(text, "retired (by the owner, ") ||
+		!strings.Contains(text, "; checklist hash "+shortHash(last.ChecklistSHA256)+"; a new approval gates it again)") {
 		t.Fatalf("owner text: %q", text)
 	}
 

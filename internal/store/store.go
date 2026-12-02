@@ -555,6 +555,10 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate db: merge gate retirements: %w", err)
 	}
+	if err := migrate(db, mergeGateRetirementsSessionAlter); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate db: merge gate retirements session: %w", err)
+	}
 	if _, err := db.Exec(milestonesSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate db: milestones: %w", err)

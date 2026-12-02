@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The reader of the merge hook (Wave F, F9 (b), `agent-jobs hook merge-gate`): which `gh pr merge` calls
@@ -895,10 +897,10 @@ func ghPrNotMerge(argv []string, dyn, bare []bool, relax bool) bool {
 type GateRetire struct {
 	// Args are the words after `gate retire`.
 	Args []string
-	// Literal says the call is written out in the command itself, so the words the reader holds are the
-	// words the program gets: in the top-level script (no sh -c, eval or substitution), the program
-	// agent-jobs by a literal name (no variable, no go run), behind no wrapper but env, and no word of
-	// the command holding an expansion or a glob.
+	// Literal says the call IS the command: one standalone simple command (no chain, newline, subshell,
+	// group, pipe, background, redirection, keyword, assignment or wrapper before the program, no sh -c,
+	// eval, substitution or go run) whose every word is plain text the shell passes on unchanged
+	// (plainWords), so the words the reader holds are the words the program gets.
 	Literal bool
 }
 
@@ -920,7 +922,7 @@ func GateRetires(cmd string) (calls []GateRetire, tooLong bool) {
 				case len(argv) == 0:
 				case dyn[0] || progName(argv[0]) == "agent-jobs":
 					if retire(1) {
-						calls = append(calls, GateRetire{Args: slices.Clone(argv[3:]), Literal: sc.depth == 0 && literalCall(c, v)})
+						calls = append(calls, GateRetire{Args: slices.Clone(argv[3:]), Literal: sc.depth == 0 && v.start == 0 && standalone(cmd, sc, c)})
 					}
 				case progName(argv[0]) == "go" && len(argv) > 2 && argv[1] == "run":
 					// `go run [build flags] PACKAGE[@version] ARGS`: any word naming agent-jobs followed by gate
@@ -938,20 +940,59 @@ func GateRetires(cmd string) (calls []GateRetire, tooLong bool) {
 	return calls, false
 }
 
-// literalCall reports a command whose every word is literal (no expansion, no glob) and that runs its
-// program directly or behind env only (xargs and the like add words the reader cannot see).
-func literalCall(c *simpleCmd, v cmdView) bool {
-	for i := range c.words {
-		if c.dyn[i] || c.bare[i] || c.glob[i] {
-			return false
+// standalone reports that c is all of cmd: the only command of the top-level script sc, and its words are
+// exactly the plain words of cmd, read a second time by a reader that knows nothing but plain words.
+func standalone(cmd string, sc *script, c *simpleCmd) bool {
+	if len(sc.pipelines) != 1 || len(sc.pipelines[0].cmds) != 1 || sc.pipelines[0].cmds[0] != c {
+		return false
+	}
+	words, ok := plainWords(cmd)
+	return ok && slices.Equal(words, c.words)
+}
+
+// plainWords reads src as ONE simple command of plain words and returns them; ok is false for anything
+// else. A plain word is text the shell passes to the program as written: unquoted ASCII letters, digits
+// and `_-./:=,@%+`, single-quoted text, and double-quoted text without `$`, a backtick or a backslash.
+// Words are separated by spaces and tabs. Everything else is refused, not interpreted: a newline or any
+// other control character (also inside quotes), `;&|()<>{}` (chains, subshells, groups, pipes,
+// redirections, braces), `$` and backticks (expansions, also the ANSI-C `$'…'` and the locale `$"…"`
+// quoting), a backslash, `~` (tilde expansion), `*?[]` (globs), `!` and `^` (history), `#` (a comment), an
+// unquoted character outside ASCII, and a quote that is not closed.
+func plainWords(src string) (words []string, ok bool) {
+	var w strings.Builder
+	in := false // a word is open (an empty quoted string is a word too)
+	rs := []rune(strings.Trim(src, " \t"))
+	for i := 0; i < len(rs); i++ {
+		switch r := rs[i]; {
+		case r == ' ' || r == '\t':
+			if in {
+				words, in = append(words, w.String()), false
+				w.Reset()
+			}
+		case r == '\'' || r == '"':
+			j := i + 1
+			for ; j < len(rs) && rs[j] != r; j++ {
+				if c := rs[j]; unicode.IsControl(c) || c == '\u2028' || c == '\u2029' || c == utf8.RuneError ||
+					(r == '"' && (c == '$' || c == '`' || c == '\\')) {
+					return nil, false
+				}
+				w.WriteRune(rs[j])
+			}
+			if j == len(rs) {
+				return nil, false
+			}
+			i, in = j, true
+		case r < utf8.RuneSelf && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-./:=,@%+", r)):
+			w.WriteRune(r)
+			in = true
+		default:
+			return nil, false
 		}
 	}
-	for _, w := range v.wrappers {
-		if w != "env" {
-			return false
-		}
+	if in {
+		words = append(words, w.String())
 	}
-	return !v.splitString && len(v.gates) == 0
+	return words, len(words) > 0
 }
 
 // RunsGateRetire reports a command that runs `agent-jobs gate retire` in a form the reader can read

@@ -151,12 +151,14 @@ const (
 )
 
 // GateOwnerWord is the owner's word an agent retires a repository on: the agent that ran the command,
-// the id of the owner's message and its verbatim quote. The store cannot verify the message; it
-// records what the agent stated.
+// the id of the owner's message and its verbatim quote, and the agent session the command ran in as
+// the CLI found it ("" when it found none). The store cannot verify the message; it records what the
+// agent stated.
 type GateOwnerWord struct {
 	Agent     string
 	MessageID string
 	Quote     string
+	Session   string
 }
 
 // GateRetirement is one row of the retirement audit log (merge_gate_retirements, append-only): who took
@@ -174,7 +176,10 @@ type GateRetirement struct {
 	Agent     string
 	MessageID string
 	Quote     string
-	At        time.Time
+	// Session is the agent session the retiring command ran in, as the CLI found it (runtime, process,
+	// directory); "" for the owner's, and for an agent's whose session was not found.
+	Session string
+	At      time.Time
 }
 
 // mergeGateRetirementsSchema is applied on every Open.
@@ -190,10 +195,14 @@ CREATE TABLE IF NOT EXISTS merge_gate_retirements (
 	agent            TEXT NOT NULL DEFAULT '',
 	message_id       TEXT NOT NULL DEFAULT '',
 	quote            TEXT NOT NULL DEFAULT '',
-	retired_at       INTEGER NOT NULL
+	retired_at       INTEGER NOT NULL,
+	session          TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS merge_gate_retirements_repo ON merge_gate_retirements(repo, id);
 `
+
+// mergeGateRetirementsSessionAlter adds the session column to a table created before it had one.
+const mergeGateRetirementsSessionAlter = `ALTER TABLE merge_gate_retirements ADD COLUMN session TEXT NOT NULL DEFAULT ''`
 
 // RetireGateRepo takes repo out of the merge gate (the owner's `agent-jobs gate retire`): it records the
 // seq of its latest approval, so a later approval gates it again, forgets its names and appends the
@@ -209,10 +218,11 @@ func (s *Store) RetireGateRepoOnOwnerWord(repo string, w GateOwnerWord, at time.
 	if strings.TrimSpace(w.Agent) == "" || strings.TrimSpace(w.MessageID) == "" || strings.TrimSpace(w.Quote) == "" {
 		return 0, errors.New("retire merge gate repo: the owner's word needs the agent, the message id and the quote")
 	}
-	return s.retireGateRepo(repo, GateRetirement{By: RetiredByAgent, Agent: w.Agent, MessageID: w.MessageID, Quote: w.Quote, At: at})
+	return s.retireGateRepo(repo, GateRetirement{By: RetiredByAgent, Agent: w.Agent, MessageID: w.MessageID, Quote: w.Quote,
+		Session: w.Session, At: at})
 }
 
-// retireGateRepo retires repo and appends r (its By, Agent, MessageID, Quote and At; the approval is
+// retireGateRepo retires repo and appends r (its By, Agent, MessageID, Quote, Session and At; the approval is
 // read here) to the audit log, in one transaction.
 func (s *Store) retireGateRepo(repo string, r GateRetirement) (int64, error) {
 	tx, err := s.db.Begin()
@@ -237,8 +247,8 @@ func (s *Store) retireGateRepo(repo string, r GateRetirement) (int64, error) {
 		return 0, fmt.Errorf("retire merge gate repo: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO merge_gate_retirements (repo, approval_seq, checklist_id, version, checklist_sha256,
-		retired_by, agent, message_id, quote, retired_at) VALUES (?,?,?,?,?,?,?,?,?,?)`, repo, seq, id, version, hash, r.By,
-		r.Agent, r.MessageID, r.Quote, r.At.Unix()); err != nil {
+		retired_by, agent, message_id, quote, session, retired_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`, repo, seq, id, version, hash, r.By,
+		r.Agent, r.MessageID, r.Quote, r.Session, r.At.Unix()); err != nil {
 		return 0, fmt.Errorf("retire merge gate repo: audit log: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -251,7 +261,7 @@ func (s *Store) retireGateRepo(repo string, r GateRetirement) (int64, error) {
 // before any read-write Open created the table).
 func (s *Store) GateRetirements(repo string) ([]GateRetirement, error) {
 	rows, err := s.db.Query(`SELECT id, repo, approval_seq, checklist_id, version, checklist_sha256, retired_by, agent,
-		message_id, quote, retired_at FROM merge_gate_retirements WHERE repo=? ORDER BY id`, repo)
+		message_id, quote, session, retired_at FROM merge_gate_retirements WHERE repo=? ORDER BY id`, repo)
 	if err != nil && strings.Contains(err.Error(), "no such table: merge_gate_retirements") {
 		return nil, nil
 	}
@@ -264,7 +274,7 @@ func (s *Store) GateRetirements(repo string) ([]GateRetirement, error) {
 		var r GateRetirement
 		var at int64
 		if err := rows.Scan(&r.ID, &r.Repo, &r.ApprovalSeq, &r.ChecklistID, &r.Version, &r.ChecklistSHA256, &r.By, &r.Agent,
-			&r.MessageID, &r.Quote, &at); err != nil {
+			&r.MessageID, &r.Quote, &r.Session, &at); err != nil {
 			return nil, fmt.Errorf("merge gate retirements: %w", err)
 		}
 		r.At = time.Unix(at, 0).UTC()
