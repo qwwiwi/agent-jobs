@@ -304,7 +304,9 @@ func addReleaseCheck(s *sdk.Server, d Deps) {
 			"feature_jobs and covered_by list the feature jobs and their covers, informational only. " +
 			"owner_line is " +
 			"the one line for the owner: «Acceptance: N of M» or «Acceptance: N of M, mismatch: R03i — reason», followed by " +
-			"«; live check needed: K test(s)» when needs_live_check is not empty.",
+			"«; live check needed: K test(s)» when needs_live_check is not empty. gate_retirement, present when the repository " +
+			"is retired from the merge gate now, is the audit record of that (by owner or agent, the owner's message_id and quote " +
+			"as the agent stated them, when, checklist id, version and hash): information, not a condition.",
 	}, func(_ context.Context, _ *sdk.CallToolRequest, in ReleaseCheckInput) (*sdk.CallToolResult, jobs.ReleaseCheckResult, error) {
 		out, err := ReleaseCheck(d.Manager, in.Repo, in.SHA)
 		if err != nil {

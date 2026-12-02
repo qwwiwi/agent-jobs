@@ -3,6 +3,7 @@ package jobs
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/qwwiwi/agent-jobs/internal/checklist"
 	"github.com/qwwiwi/agent-jobs/internal/guard"
@@ -504,13 +507,119 @@ func (m *Manager) BackfillGateNames() error {
 }
 
 // RetireRefusal is the hook's refusal of a Bash command that runs `agent-jobs gate retire` ("" = it does
-// not, guard.RunsGateRetire): the owner retires a repository in a terminal outside the agent session.
+// not, or every such call carries the owner's word). The plain form is the owner's, in a terminal outside
+// the agent session. The agent's form names the owner's word, `--owner-word "<message id>: <verbatim
+// quote>"`, and passes only when the call is written out literally (guard.GateRetire.Literal), the CLI's
+// own flag parser (ParseGateRetireArgs) reads the word from it, and the word is well-formed
+// (ParseOwnerWord). The hook cannot check the message itself: that the word is the owner's, from his
+// direct chat and not relayed, is the agent's own rule (its CLAUDE.md); the CLI records it for audit.
 func RetireRefusal(command string) string {
-	if !guard.RunsGateRetire(command) {
-		return ""
+	calls, tooLong := guard.GateRetires(command)
+	refuse := func(why string) string {
+		return MergeGatePrefix + "agent-jobs gate retire takes a repository out of the merge gate; " + why +
+			" The owner runs the plain form in a terminal outside the agent session; the agent runs it only on the " +
+			"owner's own word from his direct chat (never a relayed one), as one plain command with every word " +
+			"written out: " + GateRetireOwnerWordForm + "."
 	}
-	return MergeGatePrefix + "agent-jobs gate retire takes a repository out of the merge gate; only the owner runs it, " +
-		"in a terminal outside the agent session."
+	if tooLong {
+		return refuse("this command is too long to read.")
+	}
+	for _, c := range calls {
+		args, err := ParseGateRetireArgs(c.Args)
+		switch {
+		case err != nil:
+			return refuse("its arguments cannot be read (" + Printable(err.Error(), 200) + ").")
+		case !args.HasOwnerWord:
+			return refuse("without --owner-word only the owner runs it.")
+		case !c.Literal:
+			return refuse("with --owner-word it must be a plain top-level command with literal words (no variable, " +
+				"substitution, glob, sh -c, eval, go run or wrapper).")
+		}
+		if _, err := ParseOwnerWord(args.OwnerWord); err != nil {
+			return refuse(err.Error() + ".")
+		}
+	}
+	return ""
+}
+
+// GateRetireOwnerWordForm is the agent's form of gate retire, for messages.
+const GateRetireOwnerWordForm = `agent-jobs gate retire --agent A --owner-word "<message id>: <verbatim quote>" REPO`
+
+// GateRetireArgs are the arguments of `agent-jobs gate retire`.
+type GateRetireArgs struct {
+	// Agent is --agent ("" when not given: the CLI falls back to AGENT_JOBS_AGENT).
+	Agent string
+	// OwnerWord is --owner-word; HasOwnerWord says the flag was given (also with an empty value).
+	OwnerWord    string
+	HasOwnerWord bool
+	// Repos are the positional arguments (the CLI wants exactly one).
+	Repos []string
+}
+
+// ParseGateRetireArgs parses the words after `agent-jobs gate retire`, flags and positionals in any
+// order. The CLI and the merge hook both use it, so the hook sees the owner's word exactly when the CLI
+// does.
+func ParseGateRetireArgs(args []string) (GateRetireArgs, error) {
+	var out GateRetireArgs
+	fs := flag.NewFlagSet("gate retire", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&out.Agent, "agent", "", "agent name (env AGENT_JOBS_AGENT)")
+	fs.StringVar(&out.OwnerWord, "owner-word", "", `the owner's word the agent retires on: "<message id>: <verbatim quote>"`)
+	for {
+		if err := fs.Parse(args); err != nil {
+			return GateRetireArgs{}, err
+		}
+		if args = fs.Args(); len(args) == 0 {
+			break
+		}
+		out.Repos = append(out.Repos, args[0])
+		args = args[1:]
+	}
+	fs.Visit(func(f *flag.Flag) { out.HasOwnerWord = out.HasOwnerWord || f.Name == "owner-word" })
+	return out, nil
+}
+
+// OwnerWord is the owner's word an agent retires a repository on: the id of his message and its
+// verbatim quote.
+type OwnerWord struct {
+	MessageID string
+	Quote     string
+}
+
+// maxOwnerQuote bounds the quote of an owner word, in bytes.
+const maxOwnerQuote = 1000
+
+// ParseOwnerWord reads "<message id>: <verbatim quote>": the message id a positive decimal number, the
+// quote one line of at most maxOwnerQuote bytes with at least two letters or digits (so not empty, not
+// only quote marks or dots). It checks the form only: nothing here can tell that the owner wrote it.
+func ParseOwnerWord(s string) (OwnerWord, error) {
+	bad := func(why string) (OwnerWord, error) {
+		return OwnerWord{}, fmt.Errorf(`--owner-word must be "<message id>: <verbatim quote>" of the owner's message: %s`, why)
+	}
+	id, quote, ok := strings.Cut(s, ":")
+	id, quote = strings.TrimSpace(id), strings.TrimSpace(quote)
+	if !ok {
+		return bad("it has no colon after the message id")
+	}
+	if len(id) == 0 || len(id) > 18 || id[0] == '0' || strings.Trim(id, "0123456789") != "" {
+		return bad("the message id is not a positive number")
+	}
+	if len(quote) > maxOwnerQuote {
+		return bad(fmt.Sprintf("the quote is longer than %d bytes", maxOwnerQuote))
+	}
+	if !utf8.ValidString(quote) || strings.ContainsFunc(quote, unicode.IsControl) {
+		return bad("the quote must be one line of text")
+	}
+	said := 0
+	for _, r := range quote {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			said++
+		}
+	}
+	if said < 2 {
+		return bad("the quote is empty")
+	}
+	return OwnerWord{MessageID: id, Quote: quote}, nil
 }
 
 // check is the refusal for a merge in gated repository r ("" = allowed); warning is the needs-live-check
@@ -728,8 +837,31 @@ func remoteRepoNames(dir string) ([]string, error) {
 // RetireGate takes a repository out of the merge gate (owner CLI `agent-jobs gate retire`, no MCP tool):
 // path is its main work tree as stored, or any work tree of it while one exists. It returns the stored
 // repository; store.ErrNotGated when none of path's forms has a stored approval. A later approval of the
-// repository gates it again.
+// repository gates it again. The retirement is appended to the audit log as the owner's.
 func (m *Manager) RetireGate(path string) (string, error) {
+	return m.retireGate(path, func(repo string) error {
+		_, err := m.Store.RetireGateRepo(repo)
+		return err
+	})
+}
+
+// RetireGateOnOwnerWord is RetireGate run by this agent on the owner's recorded word (`agent-jobs gate
+// retire --owner-word`): the audit log names the agent, the message id and the quote. A word that
+// ParseOwnerWord would refuse retires nothing.
+func (m *Manager) RetireGateOnOwnerWord(path string, w OwnerWord) (string, error) {
+	w, err := ParseOwnerWord(w.MessageID + ": " + w.Quote)
+	if err != nil {
+		return "", err
+	}
+	return m.retireGate(path, func(repo string) error {
+		_, err := m.Store.RetireGateRepoOnOwnerWord(repo, store.GateOwnerWord{Agent: m.Agent, MessageID: w.MessageID, Quote: w.Quote}, m.Now())
+		return err
+	})
+}
+
+// retireGate runs retire on the first form of path (its main work tree, then path as written) that has
+// a stored approval.
+func (m *Manager) retireGate(path string, retire func(repo string) error) (string, error) {
 	if path == "" || !filepath.IsAbs(path) {
 		return "", fmt.Errorf("repo %q must be an absolute path", path)
 	}
@@ -738,7 +870,7 @@ func (m *Manager) RetireGate(path string) (string, error) {
 		forms = append([]string{main}, forms...)
 	}
 	for _, repo := range forms {
-		_, err := m.Store.RetireGateRepo(repo)
+		err := retire(repo)
 		if errors.Is(err, store.ErrNotGated) {
 			continue
 		}

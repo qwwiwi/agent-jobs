@@ -891,13 +891,24 @@ func ghPrNotMerge(argv []string, dyn, bare []bool, relax bool) bool {
 	return sub != "merge" && !hasGlob(sub) && (relax || !slices.Contains(argv[pos[1]+1:], "merge"))
 }
 
-// RunsGateRetire reports a command that runs `agent-jobs gate retire` in a form the reader can read:
+// GateRetire is one `agent-jobs gate retire` call found in a command.
+type GateRetire struct {
+	// Args are the words after `gate retire`.
+	Args []string
+	// Literal says the call is written out in the command itself, so the words the reader holds are the
+	// words the program gets: in the top-level script (no sh -c, eval or substitution), the program
+	// agent-jobs by a literal name (no variable, no go run), behind no wrapper but env, and no word of
+	// the command holding an expansion or a glob.
+	Literal bool
+}
+
+// GateRetires lists the `agent-jobs gate retire` calls of a command in a form the reader can read:
 // behind wrappers and env prefixes, in a chain, sh -c, eval or a substitution, by any path, through `go
-// run [build flags] …/agent-jobs[@version]`, or with the program from a variable. A command longer than the reader's limit counts
-// when it holds the word retire.
-func RunsGateRetire(cmd string) bool {
+// run [build flags] …/agent-jobs[@version]`, or with the program from a variable. tooLong reports a
+// command longer than the reader's limit that holds the word retire: it is not read, and counts as a call.
+func GateRetires(cmd string) (calls []GateRetire, tooLong bool) {
 	if len(cmd) > maxCommandBytes {
-		return strings.Contains(cmd, "retire")
+		return nil, strings.Contains(cmd, "retire")
 	}
 	for _, sc := range parseAll(cmd) {
 		for _, pl := range sc.pipelines {
@@ -909,21 +920,45 @@ func RunsGateRetire(cmd string) bool {
 				case len(argv) == 0:
 				case dyn[0] || progName(argv[0]) == "agent-jobs":
 					if retire(1) {
-						return true
+						calls = append(calls, GateRetire{Args: slices.Clone(argv[3:]), Literal: sc.depth == 0 && literalCall(c, v)})
 					}
 				case progName(argv[0]) == "go" && len(argv) > 2 && argv[1] == "run":
 					// `go run [build flags] PACKAGE[@version] ARGS`: any word naming agent-jobs followed by gate
 					// retire (a build flag's value is no package, and never followed by gate retire).
 					for k := 2; k < len(argv); k++ {
 						if goRunsAgentJobs(argv[k]) && retire(k+1) {
-							return true
+							calls = append(calls, GateRetire{Args: slices.Clone(argv[k+3:])})
+							break
 						}
 					}
 				}
 			}
 		}
 	}
-	return false
+	return calls, false
+}
+
+// literalCall reports a command whose every word is literal (no expansion, no glob) and that runs its
+// program directly or behind env only (xargs and the like add words the reader cannot see).
+func literalCall(c *simpleCmd, v cmdView) bool {
+	for i := range c.words {
+		if c.dyn[i] || c.bare[i] || c.glob[i] {
+			return false
+		}
+	}
+	for _, w := range v.wrappers {
+		if w != "env" {
+			return false
+		}
+	}
+	return !v.splitString && len(v.gates) == 0
+}
+
+// RunsGateRetire reports a command that runs `agent-jobs gate retire` in a form the reader can read
+// (GateRetires), or one longer than the reader's limit that holds the word retire.
+func RunsGateRetire(cmd string) bool {
+	calls, tooLong := GateRetires(cmd)
+	return tooLong || len(calls) > 0
 }
 
 // goRunsAgentJobs reports a go run package word naming agent-jobs: a path or import path whose last

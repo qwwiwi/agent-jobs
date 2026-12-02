@@ -66,7 +66,8 @@ type SystemDoctorOutput struct {
 	// MCPServer is this MCP server against the installed binary and the daemon (daemon.json).
 	MCPServer MCPServerStatus `json:"mcp_server"`
 	// MergeGate is the merge-gate state of every repository with a stored checklist approval: gated, void,
-	// retired or shipped (with the sha; not gated until a new approval, #99).
+	// retired (with the audit record of who retired it and on which owner word) or shipped (with the sha;
+	// not gated until a new approval, #99).
 	MergeGate []jobs.MergeGateView `json:"merge_gate"`
 }
 
@@ -111,7 +112,9 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			"and, with providers.openrouter set, codex_sandbox.openrouter_key_protection: protected, unprotected (codex jobs can read " +
 			"the OpenRouter key: listed in warnings, ok unaffected) or refused (a problem; codex_policy refuse), " +
 			"and merge_gate: each repository with a stored checklist approval as gated, void, retired or shipped (release_check passed " +
-			"on a sha now on origin's default branch: merges are not gated until a new approval). " +
+			"on a sha now on origin's default branch: merges are not gated until a new approval); a retired one carries retirement, " +
+			"the audit record: by owner (his terminal) or by agent with the agent, the owner's message_id and quote as the agent " +
+			"stated them, when, and the retired approval's checklist id, version and hash. " +
 			"ok=false lists the problems.",
 	}, func(_ context.Context, _ *sdk.CallToolRequest, _ SystemDoctorInput) (*sdk.CallToolResult, SystemDoctorOutput, error) {
 		m := d.Manager
