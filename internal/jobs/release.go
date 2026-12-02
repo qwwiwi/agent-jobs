@@ -102,6 +102,9 @@ type ReleaseCheckResult struct {
 	// NeedsLiveCheck are the suspect tests of the counted verdicts for the sha (all of them, each once):
 	// a warning, not a mismatch (#106); the check passes with them when every condition holds.
 	NeedsLiveCheck []string `json:"needs_live_check"`
+	// GateRetirement is the audit record of the repository's standing retirement from the merge gate
+	// (absent when it is not retired): information, no condition reads it.
+	GateRetirement *MergeGateRetirement `json:"gate_retirement,omitempty"`
 	// OwnerLine is the one line for the owner: «Acceptance: N of M» or «Acceptance: N of M, mismatch: …»,
 	// followed by «; live check needed: K test(s)» when NeedsLiveCheck is not empty.
 	OwnerLine string `json:"owner_line"`
@@ -121,6 +124,9 @@ const maxReleaseReason = 160
 func (m *Manager) ReleaseCheck(repo, sha string) (*ReleaseCheckResult, error) {
 	out, err := m.releaseCheck(repo, sha)
 	if err != nil {
+		return nil, err
+	}
+	if out.GateRetirement, err = m.gateRetirement(out.Repo); err != nil {
 		return nil, err
 	}
 	if !out.Pass {

@@ -136,3 +136,59 @@ func TestGateRetireCLI(t *testing.T) {
 		t.Fatalf("not retired: %+v %v", g, err)
 	}
 }
+
+// `agent-jobs gate retire --agent A --owner-word "<message id>: <quote>" REPO` retires on the owner's
+// recorded word: the record (agent, message id, quote, the approval's checklist id, version and hash)
+// is stored and shown by `status`; a word that is empty or has no message id retires nothing.
+func TestGateRetireCLIOwnerWord(t *testing.T) {
+	t.Setenv("AGENT_JOBS_HOME", t.TempDir())
+	gone := filepath.Join(t.TempDir(), "gone")
+	m, err := jobs.Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Store.PutApproval(store.ChecklistApproval{Repo: gone, ChecklistID: "demo", Version: 3, ChecklistSHA256: "hash3",
+		BriefSHA256: "b", Quote: "yes", ApprovedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.Close()
+	for _, word := range []string{"", "  ", "85630: ", "retire it", "85630 retire it", "0: retire it", "85630: ?!"} {
+		err := cmdGate([]string{"retire", "--agent", "test", "--owner-word", word, gone})
+		if err == nil || !strings.Contains(err.Error(), "--owner-word") {
+			t.Errorf("word %q: %v", word, err)
+		}
+	}
+	m, err = jobs.Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, err := m.Store.GateRepoOf(gone); err != nil || g.RetiredSeq != 0 {
+		t.Fatalf("a refused word retired the repository: %+v %v", g, err)
+	}
+	_ = m.Close()
+	const quote = "Нет, ты должен сам уметь снимать"
+	out := captureStdout(t, func() error {
+		return cmdGate([]string{"retire", "--agent", "test", "--owner-word", "85630: " + quote, gone})
+	})
+	if !strings.Contains(out, "retired "+gone+" from the merge gate") || !strings.Contains(out, "85630") {
+		t.Fatalf("retire: %q", out)
+	}
+	m, err = jobs.Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r, err := m.Store.LatestGateRetirement(gone)
+	if err != nil || r == nil {
+		t.Fatalf("record: %+v %v", r, err)
+	}
+	if r.By != store.RetiredByAgent || r.Agent != "test" || r.MessageID != "85630" || r.Quote != quote || r.ChecklistID != "demo" ||
+		r.Version != 3 || r.ChecklistSHA256 != "hash3" || r.At.IsZero() {
+		t.Fatalf("record: %+v", r)
+	}
+	status := captureStdout(t, func() error { return printMergeGates(m) })
+	if !strings.Contains(status, "retired") || !strings.Contains(status, "85630") || !strings.Contains(status, quote) ||
+		!strings.Contains(status, "agent test") {
+		t.Fatalf("status: %q", status)
+	}
+}

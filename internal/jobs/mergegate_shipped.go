@@ -46,6 +46,45 @@ type MergeGateView struct {
 	// the daemon saw it there (RFC 3339).
 	ShippedSHA string `json:"shipped_sha,omitempty"`
 	ShippedAt  string `json:"shipped_at,omitempty"`
+	// Retirement is the audit record of a retired repository (nil for one retired before the record existed).
+	Retirement *MergeGateRetirement `json:"retirement,omitempty"`
+}
+
+// MergeGateRetirement is who retired a repository from the merge gate, as recorded (the store's audit
+// log, merge_gate_retirements): the owner in a terminal (By owner), or an agent on the owner's word (By
+// agent, with the agent, the id of the owner's message and its quote as the agent stated them; nothing
+// verifies the message; and the agent session the command ran in, as the CLI found it), and the approval
+// retired (checklist id, version and hash).
+type MergeGateRetirement struct {
+	By              string `json:"by"`
+	Agent           string `json:"agent,omitempty"`
+	MessageID       string `json:"message_id,omitempty"`
+	Quote           string `json:"quote,omitempty"`
+	Session         string `json:"session,omitempty"`
+	At              string `json:"at"`
+	ChecklistID     string `json:"checklist_id"`
+	Version         int    `json:"version"`
+	ChecklistSHA256 string `json:"checklist_sha256"`
+}
+
+// gateRetirement is the audit record of main's standing retirement: nil when main is not retired now
+// (never, or approved again since) or was retired before the record existed.
+func (m *Manager) gateRetirement(main string) (*MergeGateRetirement, error) {
+	rec, err := m.Store.GateRepoOf(main)
+	if err != nil || rec.RetiredSeq == 0 {
+		return nil, err
+	}
+	last, err := m.Store.LatestApproval(main)
+	if err != nil || last == nil || last.Seq > rec.RetiredSeq {
+		return nil, err
+	}
+	r, err := m.Store.LatestGateRetirement(main)
+	if err != nil || r == nil || r.ApprovalSeq != rec.RetiredSeq {
+		return nil, err
+	}
+	return &MergeGateRetirement{By: r.By, Agent: Printable(r.Agent, 80), MessageID: Printable(r.MessageID, 40),
+		Quote: RedactPrintable(r.Quote, maxOwnerQuote), Session: RedactPrintable(r.Session, 400), At: r.At.UTC().Format(time.RFC3339), ChecklistID: r.ChecklistID,
+		Version: r.Version, ChecklistSHA256: r.ChecklistSHA256}, nil
 }
 
 // MergeGateText is a view as one line.
@@ -58,9 +97,30 @@ func MergeGateText(v MergeGateView) string {
 	case MergeGateVoid:
 		s += " (" + v.Reason + "; every merge is refused until it is approved again)"
 	case MergeGateRetired:
-		s += " (by the owner; a new approval gates it again)"
+		switch r := v.Retirement; {
+		case r == nil: // retired before the audit log existed
+			s += " (by the owner; a new approval gates it again)"
+		case r.By == store.RetiredByAgent:
+			session := "no agent session found"
+			if r.Session != "" {
+				session = "session " + r.Session
+			}
+			s += fmt.Sprintf(" (by agent %s on the owner's word, message %s: «%s», %s, %s; checklist hash %s; a new approval "+
+				"gates it again)", r.Agent, r.MessageID, r.Quote, r.At, session, shortHash(r.ChecklistSHA256))
+		default:
+			s += fmt.Sprintf(" (by the owner, %s; checklist hash %s; a new approval gates it again)", r.At, shortHash(r.ChecklistSHA256))
+		}
 	}
 	return s
+}
+
+// shortHash is the short form of a checklist hash for one-line texts: its first 12 characters.
+func shortHash(h string) string {
+	h = Printable(h, 64)
+	if len(h) > 12 {
+		h = h[:12]
+	}
+	return h
 }
 
 // MergeGates is the merge-gate state of every repository with a stored approval, sorted by repository.
@@ -87,6 +147,9 @@ func (m *Manager) MergeGates() ([]MergeGateView, error) {
 		switch {
 		case r.retired:
 			v.State = MergeGateRetired
+			if v.Retirement, err = m.gateRetirement(main); err != nil {
+				return nil, err
+			}
 		case r.shipped != "":
 			v.State, v.ShippedSHA, v.ShippedAt = MergeGateShipped, r.shipped, r.shippedAt.UTC().Format(time.RFC3339)
 		case r.void != "":

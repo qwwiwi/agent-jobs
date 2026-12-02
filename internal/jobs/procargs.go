@@ -64,3 +64,32 @@ func parseProcArgs2(b []byte) (argv, env []string, err error) {
 		env = append(env, s)
 	}
 }
+
+// procArgs2Exe returns the executable path a kern.procargs2 buffer starts with ("" when there is none).
+func procArgs2Exe(b []byte) string {
+	if len(b) < 4 {
+		return ""
+	}
+	i := bytes.IndexByte(b[4:], 0)
+	if i < 0 {
+		return ""
+	}
+	return string(b[4 : 4+i])
+}
+
+// sysctlAgentProc is the process table entry (agentProc) of a process whose parent is ppid, whose
+// kernel name is comm (p_comm, at most 16 bytes) and whose kern.procargs2 buffer is procargs2. A buffer
+// that is empty or cannot be parsed (another user's process, a zombie) leaves the parent and the kernel
+// name.
+func sysctlAgentProc(ppid int, comm string, procargs2 []byte) agentProc {
+	p := agentProc{ppid: ppid, names: []string{comm}}
+	argv, _, err := parseProcArgs2(procargs2)
+	if err != nil {
+		return p
+	}
+	if exe := procArgs2Exe(procargs2); exe != "" {
+		p.names = append(p.names, exe)
+	}
+	p.argv = argv
+	return p
+}

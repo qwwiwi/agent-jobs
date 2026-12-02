@@ -13,7 +13,13 @@ import (
 // can run inside a job working on it.
 //
 //	AGENT_JOBS_TEST_OUTER_WRAPPER=PID[,PID…]  wrappers (and their sessions and scopes) not counted
+//	AGENT_JOBS_TEST_OUTER_SESSION=PID[,PID…]  agent runtime processes not counted as an agent session
 func init() {
+	for _, f := range strings.Split(os.Getenv("AGENT_JOBS_TEST_OUTER_SESSION"), ",") {
+		if pid, err := strconv.Atoi(strings.TrimSpace(f)); err == nil && pid > 1 {
+			outerAgentSessions = append(outerAgentSessions, pid)
+		}
+	}
 	for _, f := range strings.Split(os.Getenv("AGENT_JOBS_TEST_OUTER_WRAPPER"), ",") {
 		if pid, err := strconv.Atoi(strings.TrimSpace(f)); err == nil && pid > 1 {
 			outerWrappers = append(outerWrappers, pid)

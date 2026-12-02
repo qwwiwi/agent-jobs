@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The reader of the merge hook (Wave F, F9 (b), `agent-jobs hook merge-gate`): which `gh pr merge` calls
@@ -891,13 +893,24 @@ func ghPrNotMerge(argv []string, dyn, bare []bool, relax bool) bool {
 	return sub != "merge" && !hasGlob(sub) && (relax || !slices.Contains(argv[pos[1]+1:], "merge"))
 }
 
-// RunsGateRetire reports a command that runs `agent-jobs gate retire` in a form the reader can read:
+// GateRetire is one `agent-jobs gate retire` call found in a command.
+type GateRetire struct {
+	// Args are the words after `gate retire`.
+	Args []string
+	// Literal says the call IS the command: one standalone simple command (no chain, newline, subshell,
+	// group, pipe, background, redirection, keyword, assignment or wrapper before the program, no sh -c,
+	// eval, substitution or go run) whose every word is plain text the shell passes on unchanged
+	// (plainWords), so the words the reader holds are the words the program gets.
+	Literal bool
+}
+
+// GateRetires lists the `agent-jobs gate retire` calls of a command in a form the reader can read:
 // behind wrappers and env prefixes, in a chain, sh -c, eval or a substitution, by any path, through `go
-// run [build flags] …/agent-jobs[@version]`, or with the program from a variable. A command longer than the reader's limit counts
-// when it holds the word retire.
-func RunsGateRetire(cmd string) bool {
+// run [build flags] …/agent-jobs[@version]`, or with the program from a variable. tooLong reports a
+// command longer than the reader's limit that holds the word retire: it is not read, and counts as a call.
+func GateRetires(cmd string) (calls []GateRetire, tooLong bool) {
 	if len(cmd) > maxCommandBytes {
-		return strings.Contains(cmd, "retire")
+		return nil, strings.Contains(cmd, "retire")
 	}
 	for _, sc := range parseAll(cmd) {
 		for _, pl := range sc.pipelines {
@@ -909,21 +922,84 @@ func RunsGateRetire(cmd string) bool {
 				case len(argv) == 0:
 				case dyn[0] || progName(argv[0]) == "agent-jobs":
 					if retire(1) {
-						return true
+						calls = append(calls, GateRetire{Args: slices.Clone(argv[3:]), Literal: sc.depth == 0 && v.start == 0 && standalone(cmd, sc, c)})
 					}
 				case progName(argv[0]) == "go" && len(argv) > 2 && argv[1] == "run":
 					// `go run [build flags] PACKAGE[@version] ARGS`: any word naming agent-jobs followed by gate
 					// retire (a build flag's value is no package, and never followed by gate retire).
 					for k := 2; k < len(argv); k++ {
 						if goRunsAgentJobs(argv[k]) && retire(k+1) {
-							return true
+							calls = append(calls, GateRetire{Args: slices.Clone(argv[k+3:])})
+							break
 						}
 					}
 				}
 			}
 		}
 	}
-	return false
+	return calls, false
+}
+
+// standalone reports that c is all of cmd: the only command of the top-level script sc, and its words are
+// exactly the plain words of cmd, read a second time by a reader that knows nothing but plain words.
+func standalone(cmd string, sc *script, c *simpleCmd) bool {
+	if len(sc.pipelines) != 1 || len(sc.pipelines[0].cmds) != 1 || sc.pipelines[0].cmds[0] != c {
+		return false
+	}
+	words, ok := plainWords(cmd)
+	return ok && slices.Equal(words, c.words)
+}
+
+// plainWords reads src as ONE simple command of plain words and returns them; ok is false for anything
+// else. A plain word is text the shell passes to the program as written: unquoted ASCII letters, digits
+// and `_-./:=,@%+`, single-quoted text, and double-quoted text without `$`, a backtick or a backslash.
+// Words are separated by spaces and tabs. Everything else is refused, not interpreted: a newline or any
+// other control character (also inside quotes), `;&|()<>{}` (chains, subshells, groups, pipes,
+// redirections, braces), `$` and backticks (expansions, also the ANSI-C `$'…'` and the locale `$"…"`
+// quoting), a backslash, `~` (tilde expansion), `*?[]` (globs), `!` and `^` (history), `#` (a comment), an
+// unquoted character outside ASCII, and a quote that is not closed.
+func plainWords(src string) (words []string, ok bool) {
+	var w strings.Builder
+	in := false // a word is open (an empty quoted string is a word too)
+	rs := []rune(strings.Trim(src, " \t"))
+	for i := 0; i < len(rs); i++ {
+		switch r := rs[i]; {
+		case r == ' ' || r == '\t':
+			if in {
+				words, in = append(words, w.String()), false
+				w.Reset()
+			}
+		case r == '\'' || r == '"':
+			j := i + 1
+			for ; j < len(rs) && rs[j] != r; j++ {
+				if c := rs[j]; unicode.IsControl(c) || c == '\u2028' || c == '\u2029' || c == utf8.RuneError ||
+					(r == '"' && (c == '$' || c == '`' || c == '\\')) {
+					return nil, false
+				}
+				w.WriteRune(rs[j])
+			}
+			if j == len(rs) {
+				return nil, false
+			}
+			i, in = j, true
+		case r < utf8.RuneSelf && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-./:=,@%+", r)):
+			w.WriteRune(r)
+			in = true
+		default:
+			return nil, false
+		}
+	}
+	if in {
+		words = append(words, w.String())
+	}
+	return words, len(words) > 0
+}
+
+// RunsGateRetire reports a command that runs `agent-jobs gate retire` in a form the reader can read
+// (GateRetires), or one longer than the reader's limit that holds the word retire.
+func RunsGateRetire(cmd string) bool {
+	calls, tooLong := GateRetires(cmd)
+	return tooLong || len(calls) > 0
 }
 
 // goRunsAgentJobs reports a go run package word naming agent-jobs: a path or import path whose last

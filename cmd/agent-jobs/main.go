@@ -120,9 +120,15 @@ const usage = `usage: agent-jobs <command> [flags]
   gate release-check --agent A --repo PATH --sha S
                                            whether sha may ship (Wave F, F7; same as release_check):
                                            JSON, the owner line on stderr, exit 1 unless it passed
-  gate retire --agent A REPO               owner only: take REPO (its main work tree path as stored,
-                                           also when it is gone) out of the merge gate (F9 (b)); a
-                                           later checklist approval gates it again
+  gate retire --agent A [--owner-word "<message id>: <verbatim quote>"] REPO
+                                           take REPO (its main work tree path as stored, also when
+                                           it is gone) out of the merge gate (F9 (b)); a later
+                                           checklist approval gates it again. The plain form is the
+                                           owner's, in a terminal: inside an agent session (told
+                                           from the process tree and the environment) it is
+                                           refused. A session runs it only with --agent written out
+                                           and --owner-word, the owner's own word from his direct
+                                           chat, recorded with the retirement and the session
   gate run --head REV [--repo DIR] [--timeout 60m] [--lock-wait 60m] -- CMD [ARGS...]
                                            a heavy local gate (check.sh, a pg suite, a build):
                                            one at a time per repository, at most
@@ -1714,7 +1720,7 @@ func cmdGate(args []string) error {
 	}
 	if len(args) == 0 || (args[0] != "slicing" && args[0] != "briefing" && args[0] != "verdict") {
 		return errors.New("usage: agent-jobs gate slicing|briefing|verdict --agent A --repo PATH [--sha S] [--checklist-id ID] | " +
-			"gate release-check --agent A --repo PATH --sha S | gate retire --agent A REPO | " + gateRunUsage[len("usage: agent-jobs "):])
+			"gate release-check --agent A --repo PATH --sha S | gate retire --agent A [--owner-word WORD] REPO | " + gateRunUsage[len("usage: agent-jobs "):])
 	}
 	fs := flag.NewFlagSet("gate "+args[0], flag.ContinueOnError)
 	agent := agentFlag(fs)
@@ -1785,30 +1791,73 @@ func cmdReleaseCheck(args []string) error {
 	return nil
 }
 
-// cmdGateRetire is `agent-jobs gate retire --agent A REPO`, the owner's way to take a repository out of the
-// merge gate (a moved or deleted work tree, a repository no longer worked on). It is a CLI command only:
-// no MCP tool reaches it, inside a job the CLI refuses every command, and the merge hook refuses it in the
-// orchestrator session's Bash (jobs.RetireRefusal): the owner runs it in a terminal outside the session.
+// agentSession reports the agent session this process runs in (jobs.DetectAgentSession); a variable so
+// the in-process tests, which run inside whatever runs the suite, can stand in for it.
+var agentSession = jobs.DetectAgentSession
+
+// cmdGateRetire is `agent-jobs gate retire --agent A [--owner-word "<message id>: <verbatim quote>"]
+// REPO`: it takes a repository out of the merge gate (a moved or deleted work tree, a repository no
+// longer worked on). It is a CLI command only: no MCP tool reaches it and inside a job the CLI refuses
+// every command. The plain form is the owner's, in a terminal outside any agent session, and is recorded
+// as the owner's. With --owner-word the orchestrator runs it on the owner's word, and the retirement is
+// recorded as the agent's, with the agent, the message id, the quote and the session (the store's audit
+// log; `status`, system_doctor and release_check show it).
+//
+// Who is calling is decided here, not by the merge hook: the hook reads the command's text
+// (jobs.RetireRefusal) and a shell can hand over the words `gate retire` in ways no reader of the text
+// sees. Inside an agent session (jobs.DetectAgentSession: the process tree, then the environment) the
+// plain form is refused, and the owner-word form needs --agent written out (AGENT_JOBS_AGENT is not read:
+// the session names the agent it acts as). So nothing a session runs is recorded as the owner's.
 func cmdGateRetire(args []string) error {
-	fs := flag.NewFlagSet("gate retire", flag.ContinueOnError)
-	agent := agentFlag(fs)
-	pos, err := parse(fs, args)
+	a, err := jobs.ParseGateRetireArgs(args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
-		return errors.New("usage: agent-jobs gate retire --agent A REPO (the repository's absolute path)")
+	if len(a.Repos) != 1 {
+		return errors.New(`usage: agent-jobs gate retire --agent A [--owner-word "<message id>: <verbatim quote>"] REPO ` +
+			"(the repository's absolute path)")
 	}
-	m, err := open(*agent)
+	sess, inSession := agentSession()
+	switch {
+	case inSession && !a.HasOwnerWord:
+		return jobs.AgentSessionRefusal(sess, "the plain form of gate retire is the owner's, in a terminal outside any agent "+
+			"session. An agent runs it only on the owner's own word from his direct chat (never a relayed one): "+
+			jobs.GateRetireOwnerWordForm)
+	case inSession && a.Agent == "":
+		return jobs.AgentSessionRefusal(sess, "gate retire --owner-word needs --agent written out here, naming the session's "+
+			"own agent (AGENT_JOBS_AGENT is not read): "+jobs.GateRetireOwnerWordForm)
+	case a.Agent == "":
+		a.Agent = os.Getenv("AGENT_JOBS_AGENT")
+	}
+	var word jobs.OwnerWord
+	if a.HasOwnerWord {
+		if word, err = jobs.ParseOwnerWord(a.OwnerWord); err != nil {
+			return err
+		}
+	}
+	m, err := open(a.Agent)
 	if err != nil {
 		return err
 	}
 	defer m.Close()
-	repo, err := m.RetireGate(pos[0])
+	if !a.HasOwnerWord {
+		repo, err := m.RetireGate(a.Repos[0])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("retired %s from the merge gate; a new checklist approval gates it again\n", repo)
+		return nil
+	}
+	repo, err := m.RetireGateOnOwnerWord(a.Repos[0], word, sess)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("retired %s from the merge gate; a new checklist approval gates it again\n", repo)
+	by := "no agent session found"
+	if inSession {
+		by = "session " + sess.Record()
+	}
+	fmt.Printf("retired %s from the merge gate on the owner's word (message %s; recorded as agent %s, %s); a new checklist "+
+		"approval gates it again\n", repo, word.MessageID, m.Agent, by)
 	return nil
 }
 
@@ -2500,8 +2549,21 @@ func mergeGateHook(args []string, stdin io.Reader, stdout, stderr io.Writer, ope
 	if err != nil {
 		return block(jobs.MergeGatePrefix + "unreadable hook input (" + jobs.Printable(err.Error(), 200) + ")")
 	}
-	if r := jobs.RetireRefusal(in.Command); in.ToolName == "Bash" && r != "" {
-		return block(r)
+	if in.ToolName == "Bash" {
+		// The session's own agent is the one this hook is registered for, by the --agent flag of the
+		// registration alone: AGENT_JOBS_AGENT is inherited from the session, which could set it, so it is no
+		// identity here (the rest of the hook still reads it). A misconfigured hook has none.
+		own := ""
+		if flagErr == nil {
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "agent" {
+					own = f.Value.String()
+				}
+			})
+		}
+		if r := jobs.RetireRefusal(in.Command, own); r != "" {
+			return block(r)
+		}
 	}
 	if in.ToolName != "Bash" || !jobs.MergeGateNeeded(in.Command) {
 		return 0
