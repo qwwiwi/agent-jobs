@@ -251,7 +251,7 @@ func TestTrustedUsageSurvivesStreamReplacementAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := (1000*2.0 + 100000*10.0 + 1000000*.2) / 1000000
+	want := (1000*2.0 + 100000*10.0 + 1000000*.1) / 1000000
 	stats, err := m.Store.GetStats(j.ID)
 	if err != nil || math.Abs(stats.CostEstimatedUSD-want) > 1e-4 {
 		t.Fatalf("trusted usage lost after replacement: %+v %v", stats, err)

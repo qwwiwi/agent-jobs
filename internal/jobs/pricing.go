@@ -56,14 +56,18 @@ func (p ModelPrice) Cost(u TokenUsage) float64 {
 		float64(u.CacheWrite)*p.CacheWrite) / 1e6
 }
 
-// listPrices are the Anthropic first-party list prices (USD per MTok, 2026-10) by normalized model
+// listPrices are the Anthropic first-party list prices (USD per MTok, 2026-12-21) by normalized model
 // name (normalizeModel): the CLI aliases name the current model of each family. Codex (gpt-*) models
 // have no built-in row: config model_prices prices them, else their cost stays unknown.
+// Haiku 5.5 is priced by the prompt length of each request. Its rows are the lower tier (prompts up to
+// 100,000 tokens), so an estimate is too low for longer prompts (0.50 / 2.50 / 0.05 / 0.625).
 var listPrices = map[string]ModelPrice{
-	"fable":      {Input: 10, Output: 50, CacheRead: 0.25, CacheWrite: 12.5},
+	"fable":      {Input: 8, Output: 40, CacheRead: 0.2, CacheWrite: 10},
+	"fable-5-2":  {Input: 8, Output: 40, CacheRead: 0.2, CacheWrite: 10},
 	"fable-5-1":  {Input: 10, Output: 50, CacheRead: 0.25, CacheWrite: 12.5},
 	"fable-5":    {Input: 10, Output: 50, CacheRead: 1, CacheWrite: 12.5},
 	"opus":       {Input: 4, Output: 20, CacheRead: 0.2, CacheWrite: 5},
+	"opus-5-6":   {Input: 4, Output: 20, CacheRead: 0.2, CacheWrite: 5},
 	"opus-5-5":   {Input: 4, Output: 20, CacheRead: 0.2, CacheWrite: 5},
 	"opus-5":     {Input: 5, Output: 25, CacheRead: 0.5, CacheWrite: 6.25},
 	"opus-4-8":   {Input: 5, Output: 25, CacheRead: 0.5, CacheWrite: 6.25},
@@ -73,8 +77,9 @@ var listPrices = map[string]ModelPrice{
 	"opus-4-1":   {Input: 15, Output: 75, CacheRead: 1.5, CacheWrite: 18.75},
 	"opus-4":     {Input: 15, Output: 75, CacheRead: 1.5, CacheWrite: 18.75},
 	"opus-4-0":   {Input: 15, Output: 75, CacheRead: 1.5, CacheWrite: 18.75},
-	"sonnet":     {Input: 2, Output: 10, CacheRead: 0.2, CacheWrite: 2.5},
-	"sonnet-5-5": {Input: 2, Output: 10, CacheRead: 0.2, CacheWrite: 2.5},
+	"sonnet":     {Input: 2, Output: 10, CacheRead: 0.1, CacheWrite: 2.5},
+	"sonnet-5-6": {Input: 2, Output: 10, CacheRead: 0.1, CacheWrite: 2.5},
+	"sonnet-5-5": {Input: 2, Output: 10, CacheRead: 0.1, CacheWrite: 2.5},
 	"sonnet-5":   {Input: 2, Output: 10, CacheRead: 0.2, CacheWrite: 2.5},
 	"sonnet-4-6": {Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75},
 	"sonnet-4-5": {Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75},

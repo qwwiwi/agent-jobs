@@ -809,7 +809,7 @@ var Complexities = []string{"light", "normal", "hard"}
 
 // defaultModels implements DEVIATIONS #6: model chosen by kind × complexity.
 var defaultModels = map[string]map[string]string{
-	// "fable" is the claude CLI alias of the latest Fable model (claude-fable-5-1 on 2026-10-15).
+	// "fable" is the claude CLI alias of the latest Fable model (claude-fable-5-2 on 2026-12-21).
 	"review":   {"light": "sonnet", "normal": "opus", "hard": "fable"},
 	"fix":      {"light": "sonnet", "normal": "opus", "hard": "fable"},
 	"research": {"light": "sonnet", "normal": "sonnet", "hard": "opus"},

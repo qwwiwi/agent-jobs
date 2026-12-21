@@ -90,8 +90,8 @@ func TestTimedOutJobEstimatedCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// sonnet: 1000 in × $2 + 100000 out × $10 + 1M cache read × $0.2, per MTok.
-	want := (1000*2.0 + 100000*10.0 + 1e6*0.2) / 1e6
+	// sonnet: 1000 in × $2 + 100000 out × $10 + 1M cache read × $0.1, per MTok.
+	want := (1000*2.0 + 100000*10.0 + 1e6*0.1) / 1e6
 	if st.CostSource != store.CostSourceEstimated || math.Abs(st.CostEstimatedUSD-want) > 1e-4 ||
 		st.InputTokens != 1000 || st.OutputTokens != 100000 || st.CacheReadTokens != 1e6 {
 		t.Fatalf("stats: %+v (want estimate %v)", st, want)
@@ -150,7 +150,7 @@ func TestAutoContinuedJobMergeCheckAndEstimate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Attempt 1 (timed out, no reported cost) priced from its tokens; attempt 2 reported its cost.
-	want := (1000*2.0 + 100000*10.0 + 1e6*0.2) / 1e6
+	want := (1000*2.0 + 100000*10.0 + 1e6*0.1) / 1e6
 	if st.CostSource != store.CostSourceEstimated || math.Abs(st.CostEstimatedUSD-want) > 1e-4 || st.CostUSD <= 0 ||
 		st.InputTokens != 1000 || st.OutputTokens != 100000 || st.CacheReadTokens != 1e6 {
 		t.Fatalf("stats: %+v (want estimate %v)", st, want)
