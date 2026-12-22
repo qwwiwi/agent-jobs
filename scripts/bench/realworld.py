@@ -12,9 +12,13 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-PRICES = {  # $/MTok: input, cache write 5m, cache write 1h, cache read, output
+# $/MTok: input, cache write 5m, cache write 1h (2x input), cache read, output. List prices of 2026-12-21.
+# Haiku 5.5 is the tier for prompts up to 100,000 tokens: longer prompts cost more than this counts.
+PRICES = {
+    "claude-opus-5-6": (4, 5, 8, 0.20, 20), "claude-sonnet-5-6": (2, 2.5, 4, 0.10, 10),
+    "claude-fable-5-2": (8, 10, 16, 0.20, 40),
     "claude-opus-5-5": (4, 5, 8, 0.20, 20), "claude-fable-5-1": (10, 12.5, 20, 0.25, 50),
-    "claude-fable-5": (10, 12.5, 20, 1.0, 50), "claude-sonnet-5-5": (2, 2.5, 4, 0.20, 10),
+    "claude-fable-5": (10, 12.5, 20, 1.0, 50), "claude-sonnet-5-5": (2, 2.5, 4, 0.10, 10),
     "claude-sonnet-5": (2, 2.5, 4, 0.20, 10), "claude-opus-4-8": (5, 6.25, 10, 0.5, 25),
     "claude-opus-4-7": (5, 6.25, 10, 0.5, 25), "claude-haiku-5-5": (0.1, 0.125, 0.2, 0.01, 0.5),
 }
