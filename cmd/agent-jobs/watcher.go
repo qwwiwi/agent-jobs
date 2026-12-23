@@ -107,6 +107,9 @@ func cmdFinding(args []string) error {
 }
 
 func cmdWatcher(args []string) error {
+	if len(args) > 0 && args[0] == "run-now" {
+		return cmdWatcherAuditRunNow(args[1:])
+	}
 	if _, inJob := jobs.InsideJob(); inJob {
 		return errors.New("watcher import is unavailable inside a job")
 	}
