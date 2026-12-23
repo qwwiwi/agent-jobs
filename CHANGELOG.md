@@ -6,9 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
+## [0.9.0] - 2026-12-23
 
+### Added
+- Add the opt-in watcher findings store, orchestrator triage tools, JSONL import, and hook and tmux reminders (#260).
+- Read settled Claude Code dialogue or a configured JSONL journal to find forgotten requests and promises, with verified quotes and a `watcher run-now --part dialogue --dry-run` preview (#260).
+- Audit recent jobs and milestones against fresh Git history, with opt-in fetching and deployment checks (#260).
+- Check approved checklists for uncovered or quiet requirements and resolve findings when their approval is shipped, retired, or expires (#260).
+- Job-done lines can reach an orchestrator that does not live in a tmux pane: config `notify.command` runs a program (an argv, no shell) with the line on its stdin (10 s timeout, a failure is logged and never fails the job), and `notify.inbox_dir` stores each line as one JSON file (`id`, `line`, `ts`, mode 600) that the new `agent-jobs inbox pull --agent A [--ack]` prints and acknowledges from a session hook (pulls take turns, a line is removed only after it was written, and an inbox dir others can write is refused). Both are off by default, follow `notify_coalesce_seconds`, and work with or without `notify_tmux_target`; they run outside the lifecycle lock, two lines at a time, at most once per batch, and without a tmux target an owner-waits job counts as delivered only when they all took its line; `examples/notify/loopback-webhook.sh` posts the line to a loopback webhook with a token read from a file (#245).
+- The orchestrator can retire a merge gate on the owner's recorded word: `agent-jobs gate retire --agent A --owner-word "<message id>: <verbatim quote>" REPO` passes the merge hook in the agent session only as the whole command, one standalone simple command of plain or quoted words (no chain, newline, subshell, wrapper, expansion, tilde or `$'…'`) that names the session's own agent with `--agent` (a positive message id, a one-line quote that is not empty); the plain form stays refused there, by the hook and by the CLI itself, which tells an agent session from its process tree (an agent runtime among the ancestors, Linux) and its environment markers and never records a session's retirement as the owner's. Every retirement is appended to the store's `merge_gate_retirements` audit log (who, when, message id, quote, agent session, checklist id, version and hash) and a retired repository shows it in `agent-jobs status` (with the short checklist hash), `system_doctor` (`merge_gate[].retirement`) and `release_check` (`gate_retirement`). The hook and the CLI check the form of the word only; that it is the owner's own, from his direct chat and never relayed, is the agent's rule (#253).
+
+### Fixed
 - Codex jobs accept managed `SessionStart` hook handlers with an `additionalContextLimit` integer from 1 to 100,000.
+- Prune removes a finished job's temp dir (`<job dir>/tmp`) 2 hours after the job ended instead of with the folder after 48 hours: new config `job_tmp_retention_hours` (default 2, `0` = as before), applied by the existing prune path and checks, and the daemon runs that temp dir pass every 10 minutes (#240).
+- `system_doctor` totals all job folders in `disk.job_dirs_bytes` (running jobs measured live by a bounded walk, `disk.job_dirs_partial` when it is a lower bound) and warns from the new config `job_dirs_warn_gb` (default 20, `0` = never) (#240).
+- Prune never crosses a mount point: every directory is opened with `openat2` (`RESOLVE_NO_XDEV|RESOLVE_BENEATH`) and checked against the device the removal started on, so a filesystem mounted inside a job folder (a bind mount included) is neither entered nor removed, its siblings still go and the job reports the path. Where `openat2` is unavailable (Linux before 5.6, a seccomp profile) nothing is removed. This applies to the 48 h prune, the 2 h temp dir pass, archive expiry and the sources and manifest cleanups; one removal is bounded to 60 s and continues on the next pass (#240).
+- Prune leaves a finished job alone while its cgroup scope stop is still pending: cleanup, resume and prune now share one hold rule (pending scope stop, pending advisor calls, live process groups) (#240).
+- `system_doctor` no longer runs a prune dry run under the lifecycle lock: `disk.prunable_bytes` is an estimate from recorded sizes, the new `disk.prune_overdue` counts finished jobs whose temp dir is still there well past the retention (listed as a problem with the oldest job id), and a recorded partial size of a finished job now sets `disk.job_dirs_partial`. `agent-jobs prune --dry-run` measures with a bounded walk and marks a capped figure `partial` ("at least") (#240).
+- Codex jobs also pass `-c agents.enabled=false`, so models that use codex multi-agent V2 get no sub-agent tools inside a job; `--disable multi_agent` alone turned off only V1 (#243).
+- Codex jobs also pass `--disable multi_agent_v2`, the codex 0.172 feature flag for multi-agent V2, next to `-c agents.enabled=false` (#243).
+- Built-in list prices: add claude-opus-5-6, claude-sonnet-5-6 and claude-fable-5-2, so jobs and usage records with these ids get a cost estimate; the `fable` alias now costs what Fable 5.2 costs, and the Sonnet 5.5 and `sonnet` cache read price is corrected to $0.10 per million tokens. The Haiku 5.5 row is the price for prompts up to 100,000 tokens (#258).
 
 ## [0.8.2] - 2026-11-11
 
@@ -386,7 +403,8 @@ No 0.2.0 was ever tagged: everything that was described as 0.2.0 is released her
 - File tools (Write/Edit/MultiEdit/NotebookEdit) cannot write inside `.git` or the job's own git dirs (symlinks resolved, `..` rejected).
 - Wrapper starts claude with a scrubbed git environment (job-only global config with the job identity, no system config, hooks/fsmonitor/ssh/credential helper/pager/editor overridden); the daemon's own git calls use the same overrides, and cleanup makes no patch when the repository config names a filter, diff command or textconv.
 
-[Unreleased]: https://github.com/qwwiwi/agent-jobs/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/qwwiwi/agent-jobs/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/qwwiwi/agent-jobs/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/qwwiwi/agent-jobs/compare/v0.8.0...v0.8.2
 [0.8.0]: https://github.com/qwwiwi/agent-jobs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/qwwiwi/agent-jobs/compare/v0.6.0...v0.7.0

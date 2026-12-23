@@ -150,6 +150,26 @@ Details: [docs/GUIDE.md, Limits](docs/GUIDE.md#limits) (codex runner, commits an
 
 ---
 
+## The watcher
+
+The watcher helps your main agent catch requests it missed, promises it has yet to keep, finished jobs whose changes are missing from the main branch or a configured deployment, and approved checklist rows that still need work.
+
+It is off by default. To turn it on, add this setting to your agent's `config.json` and restart the daemon. Dialogue checking also needs a transcript directory configured via `orchestrator_dir` or a journal via `watcher.journal_dir`.
+
+```json
+{ "watcher": {"enabled": true} }
+```
+
+Try an audit preview on an initialized agent. It reads local evidence and prints candidate findings without recording them, fetching, or calling Claude. It may create the shared watcher lock file.
+
+```bash
+agent-jobs watcher run-now --agent my-agent --part audit --dry-run
+```
+
+[Watcher setup and triage](docs/GUIDE.md#watcher)
+
+---
+
 ## Features at a glance
 
 | feature | what it is | why you want it |

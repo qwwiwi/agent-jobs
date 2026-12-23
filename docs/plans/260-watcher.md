@@ -1,6 +1,16 @@
 # #260: the watcher – nothing gets forgotten (dialogue, tasks, brief)
 
-Status: S1 implemented. S2–S5 planned. Design base: `5b881d6`.
+Status: S1–S4 are implemented and included in v0.9.0. S5 prepared the release documentation. Design base: `5b881d6`.
+
+| Slice | Included in v0.9.0 |
+|---|---|
+| S1 | Opt-in config, findings store, orchestrator triage, JSONL import, hook and tmux reminders, optional export, and six tmux wake attempts per local day. |
+| S2 | Transcript and journal inputs, redacted dialogue batches, validated proposals, oversized entry continuation, and recovery from persistently malformed answers. |
+| S3 | Git audit and deployment evidence, including opt-in fetch through the user's Git and SSH setup and a local audit preview. |
+| S4 | Checklist coverage and inactivity checks, with reconciliation when rows advance or approvals are replaced, shipped, retired, or expire. |
+| S5 | Changelog, README, guide, architecture, orchestrator skill, and separate release notes prepared for v0.9.0. |
+
+The sections below record the original design. See the [Guide](../GUIDE.md#watcher) and [Architecture](../ARCHITECTURE.md#watcher-issue-260) for the released behavior, including the shared `watcher run-now` command and preview behavior.
 
 ## 1. Goal and the three things it follows
 
@@ -452,19 +462,7 @@ Failing tests first:
 `TestWatcherChecklistSkipsUnapprovedVoidedShippedRetired`; `TestWatcherChecklistResolvedByNewApproval`;
 `TestWatcherChecklistFindingHoldsNoQuote`; `TestWatcherChecklistCapPerRun`.
 
-**S5.** Release **v0.9.0**: a minor version, because it adds features and the eleven commits since v0.8.2
-add more (Codex job resume, job-done sinks, merge gate retirement, temp dir reclaim). Contents: the
-changelog assembled with `go run ./cmd/changelog` and moved under `## [0.9.0]`; a README section «The
-watcher: nothing gets forgotten» for a beginner (what it does in three sentences, the one setting, what it
-costs: one small model call every four hours while there is new dialogue, nothing for the two record
-checks, how to see and close a finding, that it is off until switched on); GUIDE entries for the config
-block, the two tools, the commands and the hook block; the orchestrator skill and `prompts/orchestrator.md`
-gain the duty «act on `[jobs:watcher]`»; `docs/release-notes/v0.9.0.md`. The two changelog entries that cite
-the placeholder `(#9999)` get their real issue numbers before assembly.
-Acceptance: `go run ./cmd/changelog --check && PR_TITLE='Release v0.9.0' scripts/check.sh && scripts/acceptance-clean-clone.sh --from . HEAD`.
-Tests first: the existing docs tests extended, `TestGuideListsWatcherConfigKeys` and
-`TestReadmeWatcherSectionNamesTheSetting` (each key of section 9 and the tool names appear in GUIDE; the
-README section contains `"watcher": {"enabled": true}`).
+**S5.** Release text for v0.9.0. The assembled changelog and user documentation are in the repository. The release notes are included in the release handoff. The local validation and clean-clone acceptance procedure are documented in [Releasing agent-jobs](../RELEASING.md).
 
 ## 11. Verified and inferred
 
