@@ -174,6 +174,7 @@ const usage = `usage: agent-jobs <command> [flags]
                                            stdin): binds it and reminds of finished jobs needing outcomes
   findings --agent A [--status S] [--source P] [--json]
   finding set --agent A <id> taken|kept|dismissed|open [--note T] [--ref R]
+  watcher run-now --agent A [--part audit] [--dry-run]
   watcher import --agent A --input FILE [--read-through RFC3339]
   watcher run-now --agent A --part dialogue [--dry-run]
   hook brief-reminder --agent A            UserPromptSubmit hook of the orchestrator session (JSON

@@ -91,14 +91,18 @@ func startGitHeld(dir string, env []string, setup func(*exec.Cmd), args ...strin
 
 // startGitProc is startGit, with git held unreaped for the caller's own streams when held is true.
 func startGitProc(dir string, env []string, setup func(*exec.Cmd), held bool, args ...string) (*gitProc, error) {
-	cmd := exec.Command("git", args...)
+	return startDaemonCommand(exec.Command("git", args...), "git "+strings.Join(args, " "), dir,
+		append(slices.Clip(env), "GIT_TERMINAL_PROMPT=0"), setup, held)
+}
+
+func startDaemonCommand(cmd *exec.Cmd, name, dir string, env []string, setup func(*exec.Cmd), held bool) (*gitProc, error) {
 	cmd.Dir = dir
-	cmd.Env = append(slices.Clip(env), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if setup != nil {
 		setup(cmd)
 	}
-	p := &gitProc{cmd: cmd, name: "git " + strings.Join(args, " "), done: make(chan error, 1),
+	p := &gitProc{cmd: cmd, name: name, done: make(chan error, 1),
 		copied: make(chan struct{}), killed: make(chan struct{})}
 	if held {
 		p.held = make(chan struct{})
