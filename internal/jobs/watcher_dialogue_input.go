@@ -25,6 +25,9 @@ type dialogueEntry struct {
 	Text      string    `json:"text"`
 	Truncated bool      `json:"truncated,omitempty"`
 	edit      bool
+	offset    int
+	remaining bool
+	digest    string
 }
 
 type dialogueInputStats struct {
@@ -38,6 +41,7 @@ type dialogueInput struct {
 	channel    *WatcherChannelConfig
 	// A hashed project folder can share its prefix with another project. Require a matching cwd.
 	expectedCWD string
+	readFrom    time.Time
 }
 
 func (in dialogueInput) read(ctx context.Context, include func(dialogueEntry) bool) ([]dialogueEntry, dialogueInputStats, error) {
@@ -78,9 +82,13 @@ func (in dialogueInput) read(ctx context.Context, include func(dialogueEntry) bo
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
 		}
-		f, _, err := openWatcherFile(fd, name)
+		f, st, err := openWatcherFile(fd, name)
 		if err != nil {
 			stats.Skipped++
+			continue
+		}
+		if !in.journal && time.Unix(st.Mtim.Sec, st.Mtim.Nsec).Before(in.readFrom) {
+			_ = f.Close()
 			continue
 		}
 		found, malformed, err := in.readFile(ctx, f, include)

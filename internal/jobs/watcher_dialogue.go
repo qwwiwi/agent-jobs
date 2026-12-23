@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -11,7 +12,10 @@ import (
 	"github.com/qwwiwi/agent-jobs/internal/store"
 )
 
-const dialogueRetention = 35 * 24 * time.Hour
+const (
+	dialogueRetention = 35 * 24 * time.Hour
+	dialogueBadDays   = 3
+)
 
 type dialogueRunMode int
 
@@ -144,7 +148,22 @@ func (m *Manager) runDialoguePass(ctx context.Context, mode dialogueRunMode, cal
 		}
 		return nil, nil
 	}
-	records, err := m.dialogueRecords(ctx, batch.Entries[0].At)
+	first := batch.Entries[0]
+	digest := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q,%d,%s", first.ID, first.offset, first.Text)))
+	var recovery store.WatcherDialogueRecovery
+	if mode != dialoguePreview {
+		recovery, err = m.Store.WatcherDialogueRecovery()
+		if err != nil {
+			return nil, err
+		}
+		if recovery.Digest != digest {
+			recovery = store.WatcherDialogueRecovery{Digest: digest, Skipped: recovery.Skipped}
+		}
+		if recovery.SingleEntry {
+			batch.keepFirstEntry()
+		}
+	}
+	records, err := m.dialogueRecords(ctx, first.At)
 	if err != nil {
 		return nil, err
 	}
@@ -174,11 +193,11 @@ func (m *Manager) runDialoguePass(ctx context.Context, mode dialogueRunMode, cal
 	finished := m.Now()
 	pass.FinishedAt = &finished
 	if callErr != nil {
-		return m.failDialoguePass(pass, mode, callErr)
+		return m.failDialoguePass(pass, mode, callErr, first, recovery)
 	}
 	proposals, err := decodeDialogueProposals(answer)
 	if err != nil {
-		return m.failDialoguePass(pass, mode, err)
+		return m.failDialoguePass(pass, mode, err, first, recovery)
 	}
 	findings, refused := validateDialogueProposals(batch.Entries, proposals, m.loc(), prior)
 	pass.Refusals = refused
@@ -191,8 +210,14 @@ func (m *Manager) runDialoguePass(ctx context.Context, mode dialogueRunMode, cal
 	}
 
 	marks := make([]store.WatcherReadEntry, 0, len(batch.Entries))
+	var progress *store.WatcherDialogueProgress
 	for _, e := range batch.Entries {
-		marks = append(marks, store.WatcherReadEntry{Key: e.ID, Day: e.At.UTC().Format(time.DateOnly)})
+		mark := store.WatcherReadEntry{Key: e.ID, Day: e.At.UTC().Format(time.DateOnly)}
+		if e.remaining {
+			progress = &store.WatcherDialogueProgress{WatcherReadEntry: mark, Digest: e.digest, Offset: e.offset + len(e.Text)}
+		} else {
+			marks = append(marks, mark)
+		}
 	}
 	var nextFrom time.Time
 	if stats.Skipped == 0 {
@@ -202,7 +227,7 @@ func (m *Manager) runDialoguePass(ctx context.Context, mode dialogueRunMode, cal
 		}
 	}
 	pass.Result = "ok"
-	pass.Recorded, err = m.Store.FinishWatcherDialoguePass(pass.WatcherPass, findings, marks, nextFrom)
+	pass.Recorded, err = m.Store.FinishWatcherDialoguePass(pass.WatcherPass, findings, marks, progress, nextFrom)
 	return &pass, err
 }
 
@@ -216,7 +241,7 @@ func dialogueRetentionFloor(now time.Time, oldestUnread ...time.Time) time.Time 
 	return floor.UTC().Truncate(24 * time.Hour)
 }
 
-func (m *Manager) failDialoguePass(pass WatcherDialogueRun, mode dialogueRunMode, reason error) (*WatcherDialogueRun, error) {
+func (m *Manager) failDialoguePass(pass WatcherDialogueRun, mode dialogueRunMode, reason error, first dialogueEntry, recovery store.WatcherDialogueRecovery) (*WatcherDialogueRun, error) {
 	// Never carry child output, parser diagnostics or model text into the error path.
 	switch class := reason.Error(); class {
 	case "timeout", "not-json", "bad-answer":
@@ -228,7 +253,28 @@ func (m *Manager) failDialoguePass(pass WatcherDialogueRun, mode dialogueRunMode
 	if mode == dialoguePreview {
 		pass.Result = "preview-failed"
 	}
-	saveErr := m.Store.FinishWatcherDialogueAttempt(pass.WatcherPass)
+	var saveErr error
+	if mode == dialoguePreview || (pass.ErrorClass != "not-json" && pass.ErrorClass != "bad-answer") {
+		saveErr = m.Store.FinishWatcherDialogueAttempt(pass.WatcherPass)
+	} else {
+		day := pass.StartedAt.In(m.loc()).Format(time.DateOnly)
+		single := pass.Entries == 1
+		var skip *store.WatcherReadEntry
+		// Isolate the head of the queue after three bad days, and set it aside only
+		// after three bad days on its own. Outages and previews never advance this count.
+		if day > recovery.Day {
+			recovery.Day = day
+			recovery.Days++
+			if recovery.Days >= dialogueBadDays {
+				if single && recovery.SingleEntry {
+					skip = &store.WatcherReadEntry{Key: first.ID, Day: first.At.UTC().Format(time.DateOnly)}
+				} else {
+					recovery.Days, recovery.SingleEntry = 0, true
+				}
+			}
+		}
+		saveErr = m.Store.FinishWatcherDialogueBadAnswer(pass.WatcherPass, recovery, skip)
+	}
 	return &pass, errors.Join(errors.New(pass.ErrorClass), saveErr)
 }
 
@@ -244,6 +290,11 @@ func (m *Manager) watcherDialogueStatus(st *WatcherStatus) error {
 	}
 	now := m.Now()
 	cadence := dialogueSchedule(history, now, time.Duration(cfg.Watcher.IntervalMinutes)*time.Minute)
+	recovery, err := m.Store.WatcherDialogueRecovery()
+	if err != nil {
+		return err
+	}
+	st.DialogueSkippedEntries = recovery.Skipped
 	st.Dialogue = "on"
 	if !cadence.stalledSince.IsZero() {
 		st.Stalled = true

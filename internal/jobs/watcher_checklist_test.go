@@ -60,6 +60,23 @@ func watcherChecklistJob(t *testing.T, m *Manager, repo, id, status, outcome str
 	j := &store.Job{ID: id, Agent: m.Agent, RepoPath: mainWorktree(repo), Kind: "fix", Status: status,
 		CreatedAt: end.Add(-time.Hour), CoverContract: &store.CoverContract{ChecklistID: "demo", Version: 1},
 		Covers: covers, Outcome: outcome}
+	files, err := checklist.Read(j.RepoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract, err := checklist.Parse(string(files.Checklist))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contract.Version == j.CoverContract.Version {
+		for _, row := range contract.Rows {
+			if slices.Contains(covers, row.ID) {
+				j.CoverContract.Rows = append(j.CoverContract.Rows, store.CoverRow{
+					ID: row.ID, Verbatim: row.Verbatim, Contract: row.Contract, PlaceholderOK: row.PlaceholderOK,
+				})
+			}
+		}
+	}
 	if status == store.StatusSucceeded || status == store.StatusStopped {
 		j.StartedAt, j.FinishedAt = &j.CreatedAt, &end
 	}
@@ -302,4 +319,46 @@ func TestWatcherChecklistCapPerRun(t *testing.T) {
 	runChecklistWatcher(t, m)
 	assertCount(24)
 	checklistWatcherFindings(t, m, "resolved", "uncovered R01 v1")
+}
+
+func TestWatcherChecklistResolvesInactiveApproval(t *testing.T) {
+	for _, reason := range []string{"shipped", "retired", "expired"} {
+		t.Run(reason, func(t *testing.T) {
+			m, repo := watcherChecklistFixture(t, watcherRows(2), 44*24*time.Hour)
+			runChecklistWatcher(t, m)
+			opened := checklistWatcherFindings(t, m, "open", "uncovered R01 v1", "uncovered R02 v1")
+			if _, err := m.Store.SetFinding(opened[1].ID, "taken", nil, nil, m.Now()); err != nil {
+				t.Fatal(err)
+			}
+			main := mainWorktree(repo)
+			a, err := m.Store.LatestApproval(main)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch reason {
+			case "shipped":
+				err = m.Store.MarkGateShipped(main, a.Seq, gitT(t, main, "rev-parse", "HEAD"), m.Now())
+			case "retired":
+				_, err = m.Store.RetireGateRepo(main)
+			case "expired":
+				watcherChecklistNextDay(m)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			watcherChecklistNextDay(m)
+			runChecklistWatcher(t, m)
+			checklistWatcherFindings(t, m, "resolved", "uncovered R01 v1", "uncovered R02 v1")
+		})
+	}
+}
+
+func TestWatcherChecklistOlderReportCannotCompleteChangedRow(t *testing.T) {
+	m, repo := watcherChecklistFixture(t, watcherRows(2), 72*time.Hour)
+	report := "## Findings / Changes\n\n### Requirements\n\n- R01 · done · Synthetic evidence\n- R02 · done · Synthetic evidence\n"
+	watcherChecklistJob(t, m, repo, "older-report", store.StatusSucceeded, "accepted", 8*24*time.Hour, report, "R01", "R02")
+	watcherChecklistFile(t, repo, 2, "| R01 | Changed synthetic requirement | live | synthetic |\n"+strings.SplitAfter(watcherRows(2), "\n")[1])
+	watcherApproveChecklist(t, m, repo, 72*time.Hour)
+	runChecklistWatcher(t, m)
+	checklistWatcherFindings(t, m, "open", "quiet R01 v2")
 }

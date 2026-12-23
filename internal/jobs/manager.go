@@ -321,13 +321,16 @@ func newID(now time.Time) string {
 // overrides as in the job (no hooks, fsmonitor, ssh command, credential helper, pager, editor) win
 // over it; diffs additionally pass --no-ext-diff --no-textconv. The owner's global config still applies; inherited GIT_* variables are dropped.
 func daemonGitEnv() []string {
+	return daemonGitEnvWithOverrides(gitOverrides(os.DevNull))
+}
+
+func daemonGitEnvWithOverrides(overrides [][2]string) []string {
 	var out []string
 	for _, kv := range os.Environ() {
 		if k, _, _ := strings.Cut(kv, "="); !strings.HasPrefix(k, "GIT_") {
 			out = append(out, kv)
 		}
 	}
-	overrides := gitOverrides(os.DevNull)
 	out = append(out, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_EDITOR=true",
 		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(overrides)))
 	for i, kv := range overrides {

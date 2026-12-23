@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -16,8 +18,9 @@ import (
 const auditGitMaxOutput = 8 << 20
 
 var (
-	auditGitTimeout = 30 * time.Second
-	errAuditGit     = errors.New("audit git unable to verify repository data")
+	auditGitTimeout   = 30 * time.Second
+	auditFetchTimeout = 40 * time.Second
+	errAuditGit       = errors.New("audit git unable to verify repository data")
 )
 
 type auditMatch uint8
@@ -29,12 +32,16 @@ const (
 )
 
 type auditGit struct {
-	ctx  context.Context
-	repo string
+	ctx      context.Context
+	repo     string
+	timedOut bool
 }
 
-func (g auditGit) run(args ...string) (string, int, error) {
+func (g *auditGit) run(args ...string) (string, int, error) {
 	out, err := g.command(auditGitTimeout, false, args...)
+	if errors.Is(err, errGitTimeout) {
+		return "", -1, err
+	}
 	if g.ctx.Err() == nil && err == nil {
 		return out, 0, nil
 	}
@@ -45,20 +52,36 @@ func (g auditGit) run(args ...string) (string, int, error) {
 	return "", -1, errAuditGit
 }
 
-func (g auditGit) command(timeout time.Duration, fetch bool, args ...string) (string, error) {
+func (g *auditGit) command(timeout time.Duration, fetch bool, args ...string) (string, error) {
+	if g.timedOut {
+		return "", errGitTimeout
+	}
 	ctx, cancel := context.WithTimeout(g.ctx, timeout)
 	defer cancel()
 	if ctx.Err() != nil {
-		return "", errAuditGit
+		g.timedOut = true
+		return "", errGitTimeout
 	}
 	protocols := ""
+	overrides := gitOverrides(os.DevNull)
 	if fetch {
 		protocols = "file:git:http:https:ssh"
+		overrides = slices.DeleteFunc(overrides, func(kv [2]string) bool {
+			return kv[0] == "core.sshCommand" || kv[0] == "credential.helper"
+		})
+		overrides = append(overrides, [2]string{"credential.interactive", "false"})
 	}
 	// A nonexistent graft file disables grafts without Git's deprecated-file advice.
-	env := append(daemonGitEnv(), "GIT_GRAFT_FILE="+filepath.Join(os.DevNull, "agent-jobs-grafts"), "GIT_OPTIONAL_LOCKS=0",
+	env := append(daemonGitEnvWithOverrides(overrides), "GIT_GRAFT_FILE="+filepath.Join(os.DevNull, "agent-jobs-grafts"), "GIT_OPTIONAL_LOCKS=0",
 		"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="+protocols, "GIT_ASKPASS="+os.DevNull,
-		"SSH_ASKPASS="+os.DevNull, "GIT_SSH_VARIANT=ssh")
+		"SSH_ASKPASS="+os.DevNull, "SSH_ASKPASS_REQUIRE=never")
+	if fetch {
+		for _, k := range []string{"GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"} {
+			if v, ok := os.LookupEnv(k); ok {
+				env = append(env, k+"="+v)
+			}
+		}
+	}
 	out := &limitedBuffer{max: auditGitMaxOutput + 1}
 	diagnostic := &limitedBuffer{max: 1}
 	argv := append([]string{"-C", g.repo, noReplace, "--literal-pathspecs",
@@ -66,7 +89,10 @@ func (g auditGit) command(timeout time.Duration, fetch bool, args ...string) (st
 	p, err := startDaemonCommand(exec.Command("git", argv...), "watcher audit git", "", env,
 		func(c *exec.Cmd) {
 			c.Stdout = out
-			if !fetch {
+			if fetch {
+				// Neither Git nor a user's authentication helper gets a controlling terminal.
+				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			} else {
 				c.Stderr = diagnostic
 			}
 		}, false)
@@ -79,16 +105,17 @@ func (g auditGit) command(timeout time.Duration, fetch bool, args ...string) (st
 	}
 	p.mu.Unlock()
 	err = p.wait(ctx)
-	if errors.Is(err, errGitTimeout) {
-		return "", err
+	if errors.Is(err, errGitTimeout) || ctx.Err() != nil {
+		g.timedOut = true
+		return "", errGitTimeout
 	}
-	if ctx.Err() != nil || len(out.Bytes()) > auditGitMaxOutput || len(diagnostic.Bytes()) != 0 {
+	if len(out.Bytes()) > auditGitMaxOutput || len(diagnostic.Bytes()) != 0 {
 		return "", errAuditGit
 	}
 	return out.String(), err
 }
 
-func (g auditGit) output(args ...string) (string, error) {
+func (g *auditGit) output(args ...string) (string, error) {
 	out, code, err := g.run(args...)
 	if err != nil || code != 0 {
 		return "", errAuditGit
@@ -96,7 +123,7 @@ func (g auditGit) output(args ...string) (string, error) {
 	return out, nil
 }
 
-func (g auditGit) commit(ref string) (string, error) {
+func (g *auditGit) commit(ref string) (string, error) {
 	out, code, err := g.run("rev-parse", "--verify", "-q", "--end-of-options", ref+"^{commit}")
 	if err == nil && code == 1 {
 		return "", nil
@@ -108,7 +135,7 @@ func (g auditGit) commit(ref string) (string, error) {
 	return sha, nil
 }
 
-func (g auditGit) ancestor(ancestor, tip string) (bool, error) {
+func (g *auditGit) ancestor(ancestor, tip string) (bool, error) {
 	_, code, err := g.run("merge-base", "--is-ancestor", ancestor, tip)
 	if err != nil || (code != 0 && code != 1) {
 		return false, errAuditGit
@@ -118,7 +145,7 @@ func (g auditGit) ancestor(ancestor, tip string) (bool, error) {
 
 // Keep the originDefaultRef order. With no remote, a named local default is evidence
 // even when the owner has another branch checked out.
-func (g auditGit) mainRef(origin bool) (string, error) {
+func (g *auditGit) mainRef(origin bool) (string, error) {
 	prefix := "refs/heads/"
 	var candidates []string
 	if origin {
@@ -147,7 +174,7 @@ func (g auditGit) mainRef(origin bool) (string, error) {
 	return "", nil
 }
 
-func (g auditGit) canFetch(common string) bool {
+func (g *auditGit) canFetch(common string) bool {
 	// Fetching through a shared object directory is outside the opt-in. The command also
 	// drops all inherited GIT_* overrides, including GIT_OBJECT_DIRECTORY and alternates.
 	objects := filepath.Join(common, "objects")
@@ -163,24 +190,59 @@ func (g auditGit) canFetch(common string) bool {
 	return true
 }
 
-func (g auditGit) fetch(ref string) error {
-	branch, ok := strings.CutPrefix(ref, "refs/remotes/origin/")
-	if !ok || branch == "" || branch == "HEAD" {
-		return errAuditGit
+const auditOriginPrefix = "refs/remotes/origin/"
+
+func auditOriginBranch(ref string) string {
+	branch, ok := strings.CutPrefix(ref, auditOriginPrefix)
+	if !ok || branch == "HEAD" {
+		return ""
 	}
-	_, err := g.command(40*time.Second, true, "fetch", "--atomic", "--no-tags", "--no-prune",
-		"--no-prune-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-commit-graph",
-		"--no-write-fetch-head", "--refmap=", "--upload-pack=git-upload-pack", "--",
-		"origin", "+refs/heads/"+branch+":"+ref)
+	return branch
+}
+
+func (g *auditGit) fetch(refs []string) (map[string]string, error) {
+	args := []string{"fetch", "--atomic", "--no-tags", "--no-prune", "--no-prune-tags",
+		"--no-recurse-submodules", "--no-auto-maintenance", "--no-write-commit-graph",
+		"--no-write-fetch-head", "--refmap=", "--upload-pack=git-upload-pack", "--porcelain", "--verbose", "--", "origin"}
+	tips := make(map[string]string, len(refs))
+	for _, ref := range refs {
+		branch := auditOriginBranch(ref)
+		if branch == "" {
+			return nil, errAuditGit
+		}
+		args = append(args, "+refs/heads/"+branch+":"+ref)
+		tips[ref] = ""
+	}
+	out, err := g.command(auditFetchTimeout, true, args...)
 	if err != nil {
-		return errAuditGit
+		return nil, errAuditGit
 	}
-	return nil
+	for line := range strings.SplitSeq(strings.TrimSuffix(out, "\n"), "\n") {
+		// In porcelain output a space is the status character for a fast-forward.
+		if len(line) < 2 || !strings.ContainsRune(" =*+", rune(line[0])) || line[1] != ' ' {
+			return nil, errAuditGit
+		}
+		fields := strings.Fields(line[2:])
+		if len(fields) != 3 || !commitSHARe.MatchString(fields[1]) {
+			return nil, errAuditGit
+		}
+		ref := fields[2]
+		if tip, ok := tips[ref]; !ok || tip != "" {
+			return nil, errAuditGit
+		}
+		tips[ref] = fields[1]
+	}
+	for _, tip := range tips {
+		if tip == "" {
+			return nil, errAuditGit
+		}
+	}
+	return tips, nil
 }
 
 // contains applies ancestry, the same history/tree test as shippedOn, then cherry and
 // current file text. It propagates unexpected Git exits, since a false answer could open lost.
-func (g auditGit) contains(base, head, tip string) (auditMatch, error) {
+func (g *auditGit) contains(base, head, tip string) (auditMatch, error) {
 	ancestor, err := g.ancestor(head, tip)
 	if err != nil || ancestor {
 		if ancestor {
@@ -248,12 +310,18 @@ func auditRegularMode(mode string) bool {
 	return mode == "000000" || mode == "100644" || mode == "100755"
 }
 
-func (g auditGit) matchLines(base, head, tip string) (auditMatch, error) {
+func (g *auditGit) matchLines(base, head, tip string) (auditMatch, error) {
 	raw, err := g.output("diff", "--raw", "-z", "--no-abbrev", "--no-renames",
 		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", base, head, "--")
 	if err != nil {
 		return auditUnknown, err
 	}
+	type pathChange struct {
+		path    string
+		created bool
+		lines   map[string]int
+	}
+	var changes []pathChange
 	count, present, possible := 0, 0, 0
 	for raw != "" {
 		header, rest, ok := strings.Cut(raw, "\x00")
@@ -292,6 +360,7 @@ func (g auditGit) matchLines(base, head, tip string) (auditMatch, error) {
 			}
 			old = auditLineCounts(blob)
 		}
+		changes = append(changes, pathChange{path, before == "000000", added})
 		for line, n := range added {
 			count += n
 			present += min(n, max(0, lines[line]-old[line]))
@@ -304,13 +373,41 @@ func (g auditGit) matchLines(base, head, tip string) (auditMatch, error) {
 	case present*10 >= count*9:
 		return auditPresent, nil
 	case possible*10 <= count:
+		for _, change := range changes {
+			found, err := g.auditHistoricalAddition(base, tip, change.path, change.created, change.lines)
+			if found || err != nil {
+				return auditUnknown, err
+			}
+		}
 		return auditAbsent, nil
 	default:
 		return auditUnknown, nil
 	}
 }
 
-func (g auditGit) addedLines(base, head, path string) (map[string]int, error) {
+// A past addition can explain a missing path or line after a squash and later edits.
+func (g *auditGit) auditHistoricalAddition(base, tip, path string, created bool, wants map[string]int) (bool, error) {
+	args := []string{"log", "--full-history", "--diff-merges=separate", "--format=",
+		"--no-show-signature", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"}
+	if created {
+		args = append(args, "--diff-filter=A", "--name-only", "-z")
+	} else {
+		args = append(args, "-p", "-U0", "--no-indent-heuristic", "--diff-algorithm=myers",
+			"--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ", "--inter-hunk-context=0")
+	}
+	out, err := g.output(append(args, base+".."+tip, "--", path)...)
+	if err != nil || created {
+		return out != "", err
+	}
+	for line := range auditPatchAdditions(out) {
+		if wants[line] > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (g *auditGit) addedLines(base, head, path string) (map[string]int, error) {
 	patch, err := g.output("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
 		"--no-indent-heuristic", "--diff-algorithm=myers", "--output-indicator-new=+",
 		"--output-indicator-old=-", "--output-indicator-context= ", "--inter-hunk-context=0",
@@ -322,19 +419,30 @@ func (g auditGit) addedLines(base, head, path string) (map[string]int, error) {
 		return nil, nil
 	}
 	added := make(map[string]int)
-	hunk := false
-	for line := range strings.SplitSeq(patch, "\n") {
-		if strings.HasPrefix(line, "@@ ") {
-			hunk = true
-		}
-		if hunk && strings.HasPrefix(line, "+") {
-			added[line[1:]]++
-		}
+	for line := range auditPatchAdditions(patch) {
+		added[line]++
 	}
 	return added, nil
 }
 
-func (g auditGit) treeLines(tip, path string) (map[string]int, bool, error) {
+func auditPatchAdditions(patch string) func(func(string) bool) {
+	return func(yield func(string) bool) {
+		hunk := false
+		for line := range strings.SplitSeq(patch, "\n") {
+			if strings.HasPrefix(line, "diff --git ") {
+				hunk = false
+			}
+			if strings.HasPrefix(line, "@@ ") {
+				hunk = true
+			}
+			if hunk && strings.HasPrefix(line, "+") && !yield(line[1:]) {
+				return
+			}
+		}
+	}
+}
+
+func (g *auditGit) treeLines(tip, path string) (map[string]int, bool, error) {
 	entry, err := g.output("ls-tree", "-z", tip, "--", path)
 	if err != nil || entry == "" {
 		return nil, false, err
@@ -365,7 +473,7 @@ func auditLineCounts(text string) map[string]int {
 	return counts
 }
 
-func (g auditGit) remoteContains(head, mainRef string) (bool, error) {
+func (g *auditGit) remoteContains(head, mainRef string) (bool, error) {
 	out, err := g.output("for-each-ref", "--contains="+head, "--format=%(refname)%09%(symref)", "refs/remotes/")
 	if err != nil {
 		return false, err
@@ -379,7 +487,7 @@ func (g auditGit) remoteContains(head, mainRef string) (bool, error) {
 	return false, nil
 }
 
-func (g auditGit) mergeBase(main, head string) (string, error) {
+func (g *auditGit) mergeBase(main, head string) (string, error) {
 	out, code, err := g.run("merge-base", "--all", main, head)
 	if err == nil && code == 1 {
 		return "", nil
@@ -396,7 +504,7 @@ func (g auditGit) mergeBase(main, head string) (string, error) {
 
 // Deployment helpers are trusted owner configuration. Keep their output out of logs and
 // accept exactly one full commit ID which also resolves in this clone.
-func (g auditGit) deployedCommand(argv []string) string {
+func (g *auditGit) deployedCommand(argv []string) string {
 	ctx, cancel := context.WithTimeout(g.ctx, 20*time.Second)
 	defer cancel()
 	out := &limitedBuffer{max: 513}
@@ -415,7 +523,7 @@ func (g auditGit) deployedCommand(argv []string) string {
 	return ""
 }
 
-func (g auditGit) clone() (common string, err error) {
+func (g *auditGit) clone() (common string, err error) {
 	if _, err := os.Lstat(filepath.Join(g.repo, ".git")); err != nil {
 		return "", nil
 	}

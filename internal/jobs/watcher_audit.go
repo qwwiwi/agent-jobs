@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/qwwiwi/agent-jobs/internal/store"
 )
@@ -24,6 +27,8 @@ const (
 
 type auditRepo struct {
 	git          auditGit
+	originURL    string
+	commonDir    string
 	state        store.WatcherAuditRepo
 	jobs         []*store.Job
 	milestones   []*store.Milestone
@@ -70,10 +75,10 @@ func (m *Manager) runAudit(ctx context.Context, manual, dry bool) ([]store.Findi
 	passCtx, cancel := context.WithTimeout(ctx, auditBudget)
 	defer cancel()
 	result, err := m.collectAudit(passCtx, cfg.Watcher, now, local.Format(time.DateOnly), dry, baseline)
-	if err == nil {
-		err = passCtx.Err()
-	}
 	if dry {
+		if err == nil {
+			err = passCtx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +101,10 @@ func (m *Manager) runAudit(ctx context.Context, manual, dry bool) ([]store.Findi
 		return findings, nil
 	}
 	if err == nil {
-		err = m.Store.FinishWatcherAudit(passCtx, id, m.Now(), result)
+		// Commit completed observations even when the Git budget ran out.
+		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		err = m.Store.FinishWatcherAudit(saveCtx, id, m.Now(), result)
 	}
 	if err != nil {
 		class := "store"
@@ -140,13 +148,14 @@ func (m *Manager) collectAudit(ctx context.Context, cfg WatcherConfig, now time.
 	}
 
 	for _, repo := range repos {
-		if err := ctx.Err(); err != nil {
-			return result, err
+		if ctx.Err() != nil {
+			result.Partial = true
+			break
 		}
 		repo.state = priorRepos[repo.git.repo]
 		repo.state.Repo = repo.git.repo
 		repo.state.Name = RedactPrintable(filepath.Base(repo.git.repo), 0)
-		if err := m.auditReadMain(repo, cfg.Fetch && !dry, day, now); err != nil {
+		if err := m.auditReadMain(repo, cfg, day, now, dry); err != nil {
 			repo.failed = true
 		}
 		// Commit SHAs are immutable. If main moves while a repo is being read, discard
@@ -154,16 +163,29 @@ func (m *Manager) collectAudit(ctx context.Context, cfg WatcherConfig, now time.
 		start := len(result.Changes)
 		startVerdicts := len(result.Verdicts)
 		repo.auditRecords(&result, previous, cfg, now, dry)
-		if repo.main != "" {
+		if repo.main != "" && !repo.git.timedOut {
 			final, err := repo.git.commit(repo.mainRef)
-			if err != nil || final != repo.main {
+			switch {
+			case repo.git.timedOut:
+				// Keep observations already made against the captured commit.
+			case err != nil || final != repo.main:
 				repo.failed = true
 				repo.state.Fresh = false
 				result.Changes = result.Changes[:start]
 				result.Verdicts = result.Verdicts[:startVerdicts]
-			} else {
+			default:
 				repo.state.MainSHA = repo.main
 			}
+		}
+		if repo.git.timedOut {
+			repo.failed = true
+			repo.state.Fresh = false
+			// A partial comparison can record positive evidence and outcomes.
+			// It cannot prove a deployment is missing.
+			changes := slices.DeleteFunc(result.Changes[start:], func(c store.WatcherAuditChange) bool {
+				return !c.Resolve && c.Finding.Word == "undeployed"
+			})
+			result.Changes = result.Changes[:start+len(changes)]
 		}
 		if repo.failed {
 			// A later Git failure in this clone cannot leave behind a new absence alarm.
@@ -202,7 +224,7 @@ func auditSubjectRepos(ctx context.Context, jobs []*store.Job, milestones []*sto
 		}
 		r := repos[canonical]
 		if r == nil {
-			r = &auditRepo{git: auditGit{ctx, canonical}}
+			r = &auditRepo{git: auditGit{ctx: ctx, repo: canonical}}
 			repos[canonical] = r
 		}
 		return r
@@ -231,7 +253,7 @@ func auditSubjectRepos(ctx context.Context, jobs []*store.Job, milestones []*sto
 	return out
 }
 
-func (m *Manager) auditReadMain(r *auditRepo, fetch bool, day string, now time.Time) error {
+func (m *Manager) auditReadMain(r *auditRepo, cfg WatcherConfig, day string, now time.Time, dry bool) error {
 	r.state.Fresh, r.state.FreshUntil = false, nil
 	common, err := r.git.clone()
 	if err != nil || common == "" {
@@ -254,40 +276,30 @@ func (m *Manager) auditReadMain(r *auditRepo, fetch bool, day string, now time.T
 	if err != nil || ref == "" {
 		return err
 	}
-	if fetch && hasOrigin && common == filepath.Join(r.git.repo, ".git") && r.git.canFetch(common) {
-		if r.state.FetchDay != day {
-			if err := m.Store.ReserveWatcherAuditFetch(r.git.ctx, r.git.repo, day); err != nil {
-				return err
-			}
-			if err := r.git.fetch(ref); err != nil {
-				return err
-			}
-			if err := m.Store.MarkWatcherAuditFetched(r.git.ctx, r.git.repo, day, now); err != nil {
-				return err
-			}
-			r.state.FetchDay, r.state.FetchedAt = day, &now
+	if hasOrigin {
+		url, err := r.git.output("remote", "get-url", "origin")
+		if err != nil {
+			return err
 		}
-		if r.state.FetchedAt == nil {
-			return errAuditGit
-		}
-	}
-	if hasRemote {
-		var when time.Time
-		if info, err := os.Lstat(filepath.Join(common, "FETCH_HEAD")); err == nil && info.Mode().IsRegular() {
-			when = info.ModTime()
-		}
-		if r.state.FetchedAt != nil && r.state.FetchedAt.After(when) {
-			when = *r.state.FetchedAt
-		}
-		until := when.Add(24 * time.Hour)
-		if when.After(now) || !now.Before(until) {
+		r.originURL, r.commonDir = strings.TrimSuffix(url, "\n"), common
+		if auditOriginBranch(ref) == "" || r.originURL == "" || strings.ContainsAny(r.originURL, "\r\n\t") {
 			return nil
 		}
-		r.state.FreshUntil = &until
+		if cfg.Fetch && !dry && common == filepath.Join(r.git.repo, ".git") && r.git.canFetch(common) {
+			if err := m.auditTryFetch(r, cfg, ref, day, now); err != nil {
+				return err
+			}
+		}
 	}
 	main, err := r.git.commit(ref)
 	if err != nil || main == "" {
 		return err
+	}
+	if hasOrigin {
+		r.state.FreshUntil = r.trackingFreshUntil(ref, main, now)
+		if r.state.FreshUntil == nil {
+			return nil
+		}
 	}
 	if r.state.MainSHA != "" && r.state.MainSHA != main {
 		prior, err := r.git.commit(r.state.MainSHA)
@@ -310,6 +322,117 @@ func (m *Manager) auditReadMain(r *auditRepo, fetch bool, day string, now time.T
 	return nil
 }
 
+func (m *Manager) auditTryFetch(r *auditRepo, cfg WatcherConfig, main, day string, now time.Time) error {
+	if r.state.FetchDay == day {
+		return nil
+	}
+	if err := m.Store.ReserveWatcherAuditFetch(r.git.ctx, r.git.repo, day); err != nil {
+		return err
+	}
+	r.state.FetchDay = day
+	refs := []string{main}
+	if deployed := r.deploymentConfig(cfg); deployed != nil {
+		if ref := auditDeploymentTrackingRef(deployed.Ref); auditOriginBranch(ref) != "" && ref != main {
+			_, code, err := r.git.run("check-ref-format", ref)
+			if err != nil {
+				return err
+			}
+			if code == 0 {
+				refs = append(refs, ref)
+			}
+		}
+	}
+	tips, err := r.git.fetch(refs)
+	if err != nil {
+		if r.git.timedOut {
+			return err
+		}
+		// An ordinary fetch failure leaves locally verifiable evidence usable.
+		return nil
+	}
+	proof := store.WatcherAuditFetchProof{Origin: r.originDigest(), Refs: tips}
+	if err := m.Store.MarkWatcherAuditFetched(r.git.ctx, r.git.repo, day, now, proof); err != nil {
+		return err
+	}
+	r.state.FetchedAt, r.state.FetchProof = &now, proof
+	return nil
+}
+
+func (r *auditRepo) originDigest() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(r.originURL)))
+}
+
+func (r *auditRepo) trackingFreshUntil(ref, tip string, now time.Time) *time.Time {
+	fresh := func(at time.Time) bool {
+		return !at.After(now) && now.Sub(at) < 24*time.Hour
+	}
+	var when time.Time
+	if r.state.FetchedAt != nil && fresh(*r.state.FetchedAt) &&
+		r.state.FetchProof.Origin == r.originDigest() && r.state.FetchProof.Refs[ref] == tip {
+		when = *r.state.FetchedAt
+	}
+	if at := auditFetchHeadTime(r.commonDir, r.originURL, auditOriginBranch(ref), tip, now); at.After(when) {
+		when = at
+	}
+	if when.IsZero() {
+		return nil
+	}
+	return new(when.Add(24 * time.Hour))
+}
+
+func auditFetchHeadTime(common, url, branch, tip string, now time.Time) time.Time {
+	if common == "" || branch == "" {
+		return time.Time{}
+	}
+	path := filepath.Join(common, "FETCH_HEAD")
+	// Open without following links and compare the file to the path after reading it.
+	f, st, err := openWatcherFile(unix.AT_FDCWD, path)
+	if err != nil {
+		return time.Time{}
+	}
+	defer f.Close()
+	before := time.Unix(st.Mtim.Sec, st.Mtim.Nsec)
+	if before.After(now) || now.Sub(before) >= 24*time.Hour {
+		return time.Time{}
+	}
+	body, err := io.ReadAll(io.LimitReader(f, auditGitMaxOutput+1))
+	if err != nil || len(body) > auditGitMaxOutput || len(body) == 0 || body[len(body)-1] != '\n' {
+		return time.Time{}
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !after.Mode().IsRegular() || after.Size() != st.Size || !after.ModTime().Equal(before) {
+		return time.Time{}
+	}
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(info, after) {
+		return time.Time{}
+	}
+	// Git records its display URL, dropping trailing slashes and the .git suffix.
+	source := "branch '" + branch + "' of " + strings.TrimSuffix(strings.TrimRight(url, "/"), ".git")
+	found, newest := false, false
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(body), "\n"), "\n") {
+		fields := strings.SplitN(line, "\t", 3)
+		if len(fields) != 3 || !commitSHARe.MatchString(fields[0]) ||
+			(fields[1] != "" && fields[1] != "not-for-merge") {
+			return time.Time{}
+		}
+		if fields[1] == "" {
+			// A later explicit fetch may have appended its merge candidate.
+			newest = false
+		}
+		if fields[2] == source {
+			if found || fields[0] != tip {
+				return time.Time{}
+			}
+			found, newest = true, true
+		}
+	}
+	if newest {
+		return before
+	}
+	return time.Time{}
+}
+
 func auditBranch(branch string) string {
 	if strings.HasPrefix(branch, "refs/") {
 		return branch
@@ -319,6 +442,9 @@ func auditBranch(branch string) string {
 
 func (r *auditRepo) auditRecords(result *store.WatcherAuditResult, previous map[[2]string]store.WatcherAuditVerdict, cfg WatcherConfig, now time.Time, dry bool) {
 	for _, ms := range r.milestones {
+		if r.git.timedOut {
+			break
+		}
 		if ms.Status != store.MilestoneOpen || r.main == "" {
 			continue
 		}
@@ -333,6 +459,9 @@ func (r *auditRepo) auditRecords(result *store.WatcherAuditResult, previous map[
 	deployed := ""
 	readDeployed := false
 	for _, j := range r.jobs {
+		if r.git.timedOut {
+			break
+		}
 		old := previous[[2]string{r.git.repo, j.ID}]
 		if j.FinishedAt.After(old.CheckedAt) {
 			old.MergedSeenAt = nil
@@ -364,6 +493,9 @@ func (r *auditRepo) auditRecords(result *store.WatcherAuditResult, previous map[
 		})
 	}
 	for _, ms := range r.milestones {
+		if r.git.timedOut {
+			break
+		}
 		r.auditMilestone(result, ms, previous, now)
 	}
 }
@@ -407,7 +539,7 @@ func auditEarlier(j *store.Job, newer []auditJob) bool {
 			later.MilestoneID == j.MilestoneID && later.TaskKey == j.TaskKey {
 			return true
 		}
-		if acceptedReplacement || related[later.ID] {
+		if acceptedReplacement || later.match == auditPresent || related[later.ID] {
 			if later.Parent == j.ID || later.ResumedFrom == j.ID {
 				return true
 			}
@@ -532,33 +664,61 @@ func (r *auditRepo) auditMilestone(result *store.WatcherAuditResult, ms *store.M
 	}
 }
 
-func (r *auditRepo) auditDeployment(cfg WatcherConfig, now time.Time, dry bool) string {
+func (r *auditRepo) deploymentConfig(cfg WatcherConfig) *WatcherDeployed {
 	for _, d := range cfg.Deployed {
-		if !(PrepareStep{RepoGlob: d.RepoGlob}).Matches(r.git.repo) {
-			continue
+		if (PrepareStep{RepoGlob: d.RepoGlob}).Matches(r.git.repo) {
+			return &d
 		}
-		if d.Ref != "" {
-			sha, err := r.git.commit(d.Ref)
+	}
+	return nil
+}
+
+func auditDeploymentTrackingRef(ref string) string {
+	switch {
+	case strings.HasPrefix(ref, "origin/"):
+		ref = "refs/remotes/" + ref
+	case strings.HasPrefix(ref, "remotes/origin/"):
+		ref = "refs/" + ref
+	}
+	if strings.HasPrefix(ref, auditOriginPrefix) {
+		return ref
+	}
+	return ""
+}
+
+func (r *auditRepo) auditDeployment(cfg WatcherConfig, now time.Time, dry bool) string {
+	d := r.deploymentConfig(cfg)
+	if d == nil {
+		return ""
+	}
+	if d.Ref != "" {
+		if ref := auditDeploymentTrackingRef(d.Ref); ref != "" {
+			sha, err := r.git.commit(ref)
+			r.failed = r.failed || err != nil
+			if sha != "" && r.trackingFreshUntil(ref, sha, now) != nil {
+				return sha
+			}
+			return ""
+		}
+		sha, err := r.git.commit(d.Ref)
+		r.failed = r.failed || err != nil
+		return sha
+	}
+	args, _ := json.Marshal(d.Command)
+	key := fmt.Sprintf("%x", sha256.Sum256(args))
+	if !dry {
+		if sha := r.git.deployedCommand(d.Command); sha != "" {
+			r.state.DeployKey, r.state.DeploySHA, r.state.DeployAt = key, sha, &now
+			return sha
+		}
+	}
+	if r.state.DeployKey == key && r.state.DeployAt != nil {
+		age := now.Sub(*r.state.DeployAt)
+		if age >= 0 && age < 36*time.Hour {
+			sha, err := r.git.commit(r.state.DeploySHA)
 			r.failed = r.failed || err != nil
 			return sha
 		}
-		args, _ := json.Marshal(d.Command)
-		key := fmt.Sprintf("%x", sha256.Sum256(args))
-		if !dry {
-			if sha := r.git.deployedCommand(d.Command); sha != "" {
-				r.state.DeployKey, r.state.DeploySHA, r.state.DeployAt = key, sha, &now
-				return sha
-			}
-		}
-		if r.state.DeployKey == key && r.state.DeployAt != nil {
-			age := now.Sub(*r.state.DeployAt)
-			if age >= 0 && age < 36*time.Hour {
-				sha, err := r.git.commit(r.state.DeploySHA)
-				r.failed = r.failed || err != nil
-				return sha
-			}
-		}
-		return ""
 	}
 	return ""
 }

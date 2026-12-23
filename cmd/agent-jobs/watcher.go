@@ -258,6 +258,7 @@ func printWatcher(m *jobs.Manager) error {
 	} else {
 		fmt.Printf("  unread bytes: %d\n", *st.UnreadBytes)
 	}
+	fmt.Printf("  dialogue skipped entries: %d\n", st.DialogueSkippedEntries)
 	if st.DialogueInput != nil {
 		fmt.Printf("  dialogue malformed lines: %d\n", st.DialogueInput.Malformed)
 		fmt.Printf("  dialogue skipped files: %d\n", st.DialogueInput.Skipped)

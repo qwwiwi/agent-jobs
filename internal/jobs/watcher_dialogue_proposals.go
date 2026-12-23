@@ -105,13 +105,13 @@ func validateDialogueProposals(entries []dialogueEntry, proposals []dialogueProp
 			refused["bad quote length"]++
 			continue
 		}
-		if dialogueOverlap(spans[e.ID], body.Text, at, at+len(quote), start, end) {
+		if dialogueOverlap(spans[e.ID], body.Text, at, at+len(quote), start+e.offset, end+e.offset) {
 			refused["overlap"]++
 			continue
 		}
 		f := store.Finding{
 			Source: watcherDialogue, Word: p.Kind, Entry: e.ID, Side: e.Side, SaidAt: &e.At,
-			Quote: verified, QuoteStart: start, QuoteEnd: end,
+			Quote: verified, QuoteStart: start + e.offset, QuoteEnd: end + e.offset,
 			Who: RedactPrintable(p.Who, 40), To: RedactPrintable(p.To, 40), What: RedactPrintable(p.What, 160),
 			DueAt: dialogueDue(p, quote, e.At, loc),
 		}

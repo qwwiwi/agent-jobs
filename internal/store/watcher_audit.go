@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 )
 
@@ -18,6 +19,7 @@ const watcherAuditRepoSchema = `CREATE TABLE IF NOT EXISTS watcher_audit_repos (
 	rewrite_day TEXT NOT NULL DEFAULT '',
 	fetch_day TEXT NOT NULL DEFAULT '',
 	fetched_at INTEGER,
+	fetch_proof TEXT NOT NULL DEFAULT '',
 	deploy_key TEXT NOT NULL DEFAULT '',
 	deploy_sha TEXT NOT NULL DEFAULT '',
 	deploy_at INTEGER
@@ -29,8 +31,15 @@ type WatcherAuditRepo struct {
 	FreshUntil           *time.Time
 	RewriteDay, FetchDay string
 	FetchedAt            *time.Time
+	FetchProof           WatcherAuditFetchProof
 	DeployKey, DeploySHA string
 	DeployAt             *time.Time
+}
+
+// A fetch proof binds the receipt to the configured origin and exact tracking tips.
+type WatcherAuditFetchProof struct {
+	Origin string
+	Refs   map[string]string
 }
 
 type WatcherAuditVerdict struct {
@@ -65,6 +74,15 @@ func (s *Store) StartWatcherAudit(ctx context.Context, now, dayStart, dayEnd tim
 	if _, err := tx.ExecContext(ctx, watcherAuditRepoSchema); err != nil {
 		return 0, false, err
 	}
+	hasProof, err := watcherAuditHasFetchProof(ctx, tx)
+	if err != nil {
+		return 0, false, err
+	}
+	if !hasProof {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE watcher_audit_repos ADD COLUMN fetch_proof TEXT NOT NULL DEFAULT ''`); err != nil {
+			return 0, false, err
+		}
+	}
 	err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM watcher_passes
 		WHERE part='audit' AND result IN ('ok','partial'))`).Scan(&baseline)
 	if err != nil {
@@ -78,13 +96,31 @@ func (s *Store) StartWatcherAudit(ctx context.Context, now, dayStart, dayEnd tim
 	return id, baseline, tx.Commit()
 }
 
+func watcherAuditHasFetchProof(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (bool, error) {
+	var present bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('watcher_audit_repos')
+		WHERE name='fetch_proof')`).Scan(&present)
+	return present, err
+}
+
 func (s *Store) WatcherAuditRepos(ctx context.Context, latest bool) (map[string]WatcherAuditRepo, error) {
 	repos := make(map[string]WatcherAuditRepo)
 	var present bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='watcher_audit_repos')`).Scan(&present); err != nil || !present {
 		return repos, err
 	}
-	query := `SELECT repo,name,main_sha,fresh,fresh_until,rewrite_day,fetch_day,fetched_at,deploy_key,deploy_sha,deploy_at FROM watcher_audit_repos`
+	hasProof, err := watcherAuditHasFetchProof(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	proof := "''"
+	if hasProof {
+		proof = "fetch_proof"
+	}
+	query := `SELECT repo,name,main_sha,fresh,fresh_until,rewrite_day,fetch_day,fetched_at,deploy_key,deploy_sha,deploy_at,` +
+		proof + ` FROM watcher_audit_repos`
 	if latest {
 		query += ` WHERE pass_id=(SELECT max(id) FROM watcher_passes WHERE part='audit' AND result IN ('ok','partial'))`
 	}
@@ -96,12 +132,18 @@ func (s *Store) WatcherAuditRepos(ctx context.Context, latest bool) (map[string]
 	for rows.Next() {
 		var r WatcherAuditRepo
 		var freshness, fetched, deployed sql.NullInt64
+		var proof string
 		if err := rows.Scan(&r.Repo, &r.Name, &r.MainSHA, &r.Fresh, &freshness, &r.RewriteDay,
-			&r.FetchDay, &fetched, &r.DeployKey, &r.DeploySHA, &deployed); err != nil {
+			&r.FetchDay, &fetched, &r.DeployKey, &r.DeploySHA, &deployed, &proof); err != nil {
 			return nil, err
 		}
 		r.FreshUntil, r.DeployAt = convTS(freshness), convTS(deployed)
 		r.FetchedAt = convTS(fetched)
+		if proof != "" {
+			if err := json.Unmarshal([]byte(proof), &r.FetchProof); err != nil {
+				return nil, err
+			}
+		}
 		repos[r.Repo] = r
 	}
 	return repos, rows.Err()
@@ -130,13 +172,17 @@ func (s *Store) WatcherAuditVerdicts(ctx context.Context, since time.Time) (map[
 
 func (s *Store) ReserveWatcherAuditFetch(ctx context.Context, repo, day string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO watcher_audit_repos (repo,fetch_day) VALUES (?,?)
-		ON CONFLICT (repo) DO UPDATE SET fetch_day=excluded.fetch_day, fetched_at=NULL`, repo, day)
+		ON CONFLICT (repo) DO UPDATE SET fetch_day=excluded.fetch_day`, repo, day)
 	return err
 }
 
-func (s *Store) MarkWatcherAuditFetched(ctx context.Context, repo, day string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE watcher_audit_repos SET fetched_at=? WHERE repo=? AND fetch_day=?`,
-		at.Unix(), repo, day)
+func (s *Store) MarkWatcherAuditFetched(ctx context.Context, repo, day string, at time.Time, proof WatcherAuditFetchProof) error {
+	encoded, err := json.Marshal(proof)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE watcher_audit_repos SET fetched_at=?, fetch_proof=? WHERE repo=? AND fetch_day=?`,
+		at.Unix(), string(encoded), repo, day)
 	return err
 }
 

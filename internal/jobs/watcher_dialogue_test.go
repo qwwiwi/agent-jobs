@@ -183,7 +183,7 @@ func TestWatcherBatchOldestFirstCapAndSettleHour(t *testing.T) {
 		entry("recent", time.Minute, "waiting"), entry("third", time.Hour, "third"),
 		entry("already", 4*time.Hour, "already read"), entry("second", 2*time.Hour, "second"),
 		entry("oldest", 3*time.Hour, "oldest"), entry("before-first-run", 25*time.Hour, "ignored"),
-	}, map[string]bool{"already": true}, dialogueTestTime.Add(-24*time.Hour), dialogueTestTime, 12)
+	}, map[string]bool{"already": true}, nil, dialogueTestTime.Add(-24*time.Hour), dialogueTestTime, 12)
 	if len(got.Entries) != 2 || got.Entries[0].ID != "oldest" || got.Entries[1].ID != "second" ||
 		got.Bytes != 12 || got.EligibleBytes != 17 {
 		t.Fatalf("batch entries=%v bytes=%d eligible=%d", got.Entries, got.Bytes, got.EligibleBytes)
@@ -193,7 +193,7 @@ func TestWatcherBatchOldestFirstCapAndSettleHour(t *testing.T) {
 func TestWatcherBatchIsRedacted(t *testing.T) {
 	value := "sk-ant-" + strings.Repeat("x", 30)
 	entry := dialogueEntry{ID: "one", Side: "owner", At: dialogueTestTime.Add(-time.Hour), Text: "Please track the sample " + value}
-	batch := buildDialogueBatch([]dialogueEntry{entry}, nil, time.Time{}, dialogueTestTime, 1000)
+	batch := buildDialogueBatch([]dialogueEntry{entry}, nil, nil, time.Time{}, dialogueTestTime, 1000)
 	prompt := dialoguePrompt(batch.Entries, nil)
 	if strings.Contains(prompt, value) || !strings.Contains(prompt, "[redacted:anthropic]") {
 		t.Fatal("redaction missing from prompt")
@@ -613,5 +613,104 @@ func TestWatcherDialogueRetentionDrainsOldUnreadBeforeRetiringIt(t *testing.T) {
 	pass, err = m.runDialogue(t.Context(), false, successfulDialogueAnswer)
 	if err != nil || pass != nil {
 		t.Fatalf("retired dialogue read again: pass=%+v err=%v", pass, err)
+	}
+}
+
+func TestWatcherDialogueRejectsOwnerRequestCitingAgent(t *testing.T) {
+	entry := dialogueEntry{ID: "agent-entry", Side: "agent", Text: "Please catalogue the sample entries"}
+	proposal := dialogueProposal{Kind: "request", Entry: entry.ID, Side: "owner", Quote: entry.Text}
+	got, refused := validateDialogueProposals([]dialogueEntry{entry}, []dialogueProposal{proposal}, time.UTC, nil)
+	if len(got) != 0 || refused["bad side"] != 1 {
+		t.Fatalf("mismatched speaker accepted: %d findings, refusals %v", len(got), refused)
+	}
+}
+
+func TestWatcherDialogueIsolatesAndSkipsPoisonEntry(t *testing.T) {
+	m, now := dialogueJournal(t)
+	entries := filepath.Join(m.Cfg.Watcher.JournalDir, now.Format(time.DateOnly)+".jsonl")
+	writeDialogueFixture(t, entries,
+		fmt.Sprintf(`{"id":"poison","ts":%q,"role":"owner","text":"Synthetic poisoned entry"}`+"\n", now.Add(-3*time.Hour).Format(time.RFC3339))+
+			fmt.Sprintf(`{"id":"sample-entry","ts":%q,"role":"owner","text":%q}`+"\n", now.Add(-2*time.Hour).Format(time.RFC3339), dialogueTestText))
+	var narrowed bool
+	call := func(ctx context.Context, id int64, prompt string) (string, float64, error) {
+		if strings.Contains(prompt, "Synthetic poisoned entry") {
+			narrowed = narrowed || !strings.Contains(prompt, dialogueTestText)
+			return "invalid answer", .01, nil
+		}
+		return successfulDialogueAnswer(ctx, id, prompt)
+	}
+	for range 12 {
+		_, _ = m.runDialogue(t.Context(), false, call)
+		*now = now.Add(25 * time.Hour)
+	}
+	read, err := m.Store.WatcherEntryRead("sample-entry")
+	status, statusErr := m.WatcherStatus()
+	encoded, encodeErr := json.Marshal(status)
+	if err != nil || statusErr != nil || encodeErr != nil || !read || !narrowed ||
+		!strings.Contains(string(encoded), `"dialogue_skipped_entries":1`) {
+		t.Fatalf("poison was not isolated and counted: narrowed=%t newer read=%t status=%+v errors=%v/%v/%v",
+			narrowed, read, status, err, statusErr, encodeErr)
+	}
+}
+
+func TestWatcherDialogueOversizedEntryContinues(t *testing.T) {
+	m, now := dialogueJournal(t)
+	m.Cfg.Watcher.MaxBatchKB = 16
+	const tail = "Please catalogue the sample entries"
+	prefix := strings.Repeat("x", (16<<10)-1) + "é"
+	writeDialogueFixture(t, filepath.Join(m.Cfg.Watcher.JournalDir, now.Format(time.DateOnly)+".jsonl"),
+		fmt.Sprintf(`{"id":"sample-entry","ts":%q,"role":"owner","text":%q}`+"\n", now.Add(-2*time.Hour).Format(time.RFC3339), prefix+tail))
+	var prompts []string
+	call := func(ctx context.Context, id int64, prompt string) (string, float64, error) {
+		prompts = append(prompts, prompt)
+		if strings.Contains(prompt, tail) {
+			return successfulDialogueAnswer(ctx, id, prompt)
+		}
+		return `{"findings":[]}`, .01, nil
+	}
+	if _, err := m.runDialoguePass(t.Context(), dialogueManual, call); err != nil {
+		t.Fatal(err)
+	}
+	earlyRead, err := m.Store.WatcherEntryRead("sample-entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass, err := m.runDialoguePass(t.Context(), dialogueManual, call)
+	if earlyRead || len(prompts) != 2 || pass == nil || pass.Recorded != 1 || err != nil {
+		t.Fatalf("oversized entry: read after prefix=%t calls=%d tail pass=%+v err=%v", earlyRead, len(prompts), pass, err)
+	}
+	if strings.Contains(prompts[1], strings.Repeat("x", 20)) || !strings.Contains(prompts[1], "é"+tail) {
+		t.Fatal("resumed prompt did not start at the remaining UTF-8 text")
+	}
+	read, err := m.Store.WatcherEntryRead("sample-entry")
+	if err != nil || !read {
+		t.Fatalf("finished entry not marked read: %t, %v", read, err)
+	}
+}
+
+func TestWatcherDialogueSkipsTranscriptModifiedBeforeCursor(t *testing.T) {
+	m := newWatcher(t)
+	m.Cfg.OrchestratorDir = t.TempDir()
+	m.Cfg.Watcher.JournalDir = ""
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	in, err := dialogueInputFor(m.Cfg, m.Agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(in.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(in.dir, "synthetic-transcript.jsonl")
+	writeDialogueFixture(t, file, "malformed transcript line\n")
+	from := m.Now().Add(-24 * time.Hour)
+	auditSetMtime(t, file, from.Add(-time.Second))
+	_, stats, err := m.loadDialogueBatch(t.Context(), m.Cfg, from, m.Now())
+	if err != nil || stats.Malformed != 0 {
+		t.Fatalf("read a transcript older than the cursor: malformed=%d err=%v", stats.Malformed, err)
+	}
+	auditSetMtime(t, file, from)
+	_, stats, err = m.loadDialogueBatch(t.Context(), m.Cfg, from, m.Now())
+	if err != nil || stats.Malformed != 1 {
+		t.Fatalf("transcript at the cursor was skipped: malformed=%d err=%v", stats.Malformed, err)
 	}
 }

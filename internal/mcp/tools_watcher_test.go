@@ -74,7 +74,7 @@ func TestWatcherSystemDoctorShowsAllParts(t *testing.T) {
 	pass.ID, pass.Result = id, "ok"
 	finished := m.Now()
 	pass.FinishedAt = &finished
-	if _, err := m.Store.FinishWatcherDialoguePass(pass, nil, nil, time.Time{}); err != nil {
+	if _, err := m.Store.FinishWatcherDialoguePass(pass, nil, nil, nil, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if !m.StartWatcher(t.Context()) {

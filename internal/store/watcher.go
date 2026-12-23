@@ -97,7 +97,7 @@ func (s *Store) InitWatcher() error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(watcherSchema + watcherDialogueCursorSchema + ";" + watcherWakeSchema); err != nil {
+	if _, err := tx.Exec(watcherSchema + watcherDialogueCursorSchema + ";" + watcherDialogueRecoverySchema + ";" + watcherWakeSchema); err != nil {
 		return err
 	}
 	// CREATE TABLE IF NOT EXISTS only installs the base schema. Migrate columns on existing tables too.

@@ -250,15 +250,16 @@ func (m *Manager) watcherLock(name string) (func(), error) {
 }
 
 type WatcherStatus struct {
-	Enabled              bool                          `json:"enabled"`
-	Parts                []string                      `json:"parts"`
-	LastPass             map[string]*store.WatcherPass `json:"last_pass"`
-	DialogueInput        *dialogueInputStats           `json:"dialogue_input,omitempty"`
-	Dialogue             string                        `json:"dialogue"`
-	UnreadBytes          *int64                        `json:"unread_bytes"`
-	Stalled              bool                          `json:"stalled"`
-	RepositoriesNotFresh []string                      `json:"repositories_not_fresh"`
-	OpenFindingsByWord   map[string]int                `json:"open_findings_by_word"`
+	Enabled                bool                          `json:"enabled"`
+	Parts                  []string                      `json:"parts"`
+	LastPass               map[string]*store.WatcherPass `json:"last_pass"`
+	DialogueInput          *dialogueInputStats           `json:"dialogue_input,omitempty"`
+	Dialogue               string                        `json:"dialogue"`
+	UnreadBytes            *int64                        `json:"unread_bytes"`
+	DialogueSkippedEntries int                           `json:"dialogue_skipped_entries"`
+	Stalled                bool                          `json:"stalled"`
+	RepositoriesNotFresh   []string                      `json:"repositories_not_fresh"`
+	OpenFindingsByWord     map[string]int                `json:"open_findings_by_word"`
 }
 
 func (m *Manager) WatcherStatus() (*WatcherStatus, error) {

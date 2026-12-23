@@ -3,8 +3,10 @@ package jobs
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,16 +71,21 @@ func (m *Manager) loadDialogueBatch(ctx context.Context, cfg Config, from, now t
 	if err != nil {
 		return dialogueBatch{}, dialogueInputStats{}, err
 	}
+	progress, err := m.Store.WatcherDialogueProgress()
+	if err != nil {
+		return dialogueBatch{}, dialogueInputStats{}, err
+	}
+	in.readFrom = from
 	entries, stats, err := in.read(ctx, func(entry dialogueEntry) bool {
 		return !read[entry.ID] && !entry.At.Before(from) && !entry.At.After(now)
 	})
 	if err != nil {
 		return dialogueBatch{}, stats, err
 	}
-	return buildDialogueBatch(entries, read, from, now, cfg.Watcher.MaxBatchKB<<10), stats, nil
+	return buildDialogueBatch(entries, read, progress, from, now, cfg.Watcher.MaxBatchKB<<10), stats, nil
 }
 
-func buildDialogueBatch(entries []dialogueEntry, read map[string]bool, from, now time.Time, capBytes int) dialogueBatch {
+func buildDialogueBatch(entries []dialogueEntry, read map[string]bool, progress map[string]store.WatcherDialogueProgress, from, now time.Time, capBytes int) dialogueBatch {
 	slices.SortFunc(entries, func(a, b dialogueEntry) int {
 		if c := a.At.Compare(b.At); c != 0 {
 			return c
@@ -95,6 +102,12 @@ func buildDialogueBatch(entries []dialogueEntry, read map[string]bool, from, now
 		if strings.TrimSpace(entry.Text) == "" {
 			continue
 		}
+		if p, ok := progress[entry.ID]; ok || len(entry.Text) > capBytes {
+			entry.digest = fmt.Sprintf("%x", sha256.Sum256([]byte(entry.Text)))
+			if p.Digest == entry.digest && p.Offset > 0 && p.Offset < len(entry.Text) && utf8.RuneStart(entry.Text[p.Offset]) {
+				entry.offset, entry.Text, entry.Truncated = p.Offset, entry.Text[p.Offset:], true
+			}
+		}
 		size := len(entry.Text)
 		out.UnreadBytes += int64(size)
 		if !entry.At.After(settled) {
@@ -108,15 +121,15 @@ func buildDialogueBatch(entries []dialogueEntry, read map[string]bool, from, now
 				continue
 			}
 			if len(out.Entries) == 0 && capBytes > 0 {
-				// The entry itself can exceed the batch cap. Present its redacted prefix once.
 				cut := capBytes
-				for !utf8.RuneStart(entry.Text[cut]) {
+				for cut > 0 && !utf8.RuneStart(entry.Text[cut]) {
 					cut--
 				}
-				entry.Text, entry.Truncated = entry.Text[:cut], true
-				out.Entries = append(out.Entries, entry)
-				out.Bytes = cut
-				continue
+				if cut > 0 {
+					entry.Text, entry.Truncated, entry.remaining = entry.Text[:cut], true, true
+					out.Entries = append(out.Entries, entry)
+					out.Bytes = cut
+				}
 			}
 		}
 		if out.OldestLeft.IsZero() {
@@ -124,6 +137,15 @@ func buildDialogueBatch(entries []dialogueEntry, read map[string]bool, from, now
 		}
 	}
 	return out
+}
+
+func (b *dialogueBatch) keepFirstEntry() {
+	if len(b.Entries) < 2 {
+		return
+	}
+	b.OldestLeft = b.Entries[1].At
+	b.Bytes = len(b.Entries[0].Text)
+	b.Entries = b.Entries[:1]
 }
 
 func (m *Manager) dialogueRecords(ctx context.Context, oldest time.Time) ([]string, error) {

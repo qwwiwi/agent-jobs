@@ -180,12 +180,18 @@ func (p *watcherChecklistScan) reconcile(repoID string, a *store.ChecklistApprov
 func (m *Manager) watcherChecklistRows(ctx context.Context, repo string, a *store.ChecklistApproval, now time.Time,
 	quietFor time.Duration) ([]watcherChecklistRow, error) {
 	age := now.Sub(a.ApprovedAt)
-	if age < 0 || age > watcherChecklistApprovalAge {
+	if age < 0 {
 		return nil, nil
 	}
+	if age > watcherChecklistApprovalAge {
+		return []watcherChecklistRow{}, nil
+	}
 	gate, err := m.Store.GateRepoOf(repo)
-	if err != nil || a.Seq <= gate.RetiredSeq || a.Seq == gate.ShippedSeq {
+	if err != nil {
 		return nil, err
+	}
+	if a.Seq <= gate.RetiredSeq || a.Seq == gate.ShippedSeq {
+		return []watcherChecklistRow{}, nil
 	}
 
 	// As in the merge gate, a missing, unreadable or edited file supplies no valid approval.
@@ -203,7 +209,7 @@ func (m *Manager) watcherChecklistRows(ctx context.Context, repo string, a *stor
 	if err != nil || !valid || latest.Seq != a.Seq {
 		return nil, err
 	}
-	coverage, err := m.watcherChecklistCoverage(ctx, a)
+	coverage, err := m.watcherChecklistCoverage(ctx, a, c)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +240,7 @@ type watcherRowCoverage struct {
 	finished      time.Time
 }
 
-func (m *Manager) watcherChecklistCoverage(ctx context.Context, a *store.ChecklistApproval) (map[string]watcherRowCoverage, error) {
+func (m *Manager) watcherChecklistCoverage(ctx context.Context, a *store.ChecklistApproval, current *checklist.Checklist) (map[string]watcherRowCoverage, error) {
 	jobs, err := m.Store.CoverJobs(a.Repo, a.ChecklistID)
 	if err != nil {
 		return nil, err
@@ -274,7 +280,8 @@ func (m *Manager) watcherChecklistCoverage(ctx context.Context, a *store.Checkli
 				return nil, err
 			}
 			for _, line := range ParseRequirements(report, job.Covers).Lines {
-				if line.Status == "done" && slices.Contains(job.Covers, line.ID) {
+				if line.Status == "done" && slices.Contains(job.Covers, line.ID) &&
+					watcherReportCoversCurrentRow(job.Contract, current, line.ID) {
 					markWatcherChecklistDone(coverage, line.ID)
 				}
 			}
@@ -304,6 +311,21 @@ func (m *Manager) watcherChecklistCoverage(ctx context.Context, a *store.Checkli
 		markWatcherChecklistDone(coverage, w.Requirement)
 	}
 	return coverage, nil
+}
+
+func watcherReportCoversCurrentRow(contract store.CoverContract, current *checklist.Checklist, id string) bool {
+	row, ok := current.Row(id)
+	if !ok {
+		return false
+	}
+	for _, covered := range contract.Rows {
+		if covered.ID == id {
+			return covered.Verbatim == row.Verbatim && covered.Contract == row.Contract &&
+				covered.PlaceholderOK == row.PlaceholderOK
+		}
+	}
+	// Older job records may lack row snapshots. Only the matching version can prove coverage.
+	return len(contract.Rows) == 0 && contract.Version == current.Version
 }
 
 func markWatcherChecklistDone(coverage map[string]watcherRowCoverage, id string) {

@@ -602,7 +602,8 @@ type CoverJob struct {
 	FinishedAt *time.Time
 	Outcome    string
 	// Covers are the requirement IDs the job was started with.
-	Covers []string
+	Covers   []string
+	Contract CoverContract
 }
 
 // CoverJobs lists the fix and general jobs of repo whose covers were read from checklist id (any
@@ -640,6 +641,7 @@ func (s *Store) coverJobs(repo, id, and string) ([]CoverJob, error) {
 		}
 		if c.ChecklistID == id {
 			j.Covers = SplitNames(covers)
+			j.Contract = c
 			j.CreatedAt, j.StartedAt, j.FinishedAt = time.Unix(created, 0).UTC(), convTS(started), convTS(finished)
 			out = append(out, j)
 		}

@@ -134,7 +134,10 @@ func (f auditFixture) remote(t *testing.T, fresh bool) {
 func auditStamp(t *testing.T, repo string, at time.Time) {
 	t.Helper()
 	path := filepath.Join(repo, ".git", "FETCH_HEAD")
-	if err := os.WriteFile(path, nil, 0o644); err != nil {
+	sha := gitT(t, repo, "rev-parse", "origin/main")
+	url := gitT(t, repo, "remote", "get-url", "origin")
+	receipt := fmt.Sprintf("%s\t\tbranch 'main' of %s\n", sha, strings.TrimSuffix(url, ".git"))
+	if err := os.WriteFile(path, []byte(receipt), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, at, at); err != nil {
