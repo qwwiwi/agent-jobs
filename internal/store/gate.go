@@ -592,11 +592,15 @@ func (s *Store) VerdictByJob(jobID string, attempt int) (*JudgeVerdict, error) {
 
 // CoverJob is a feature job (fix or general) whose covers name a checklist: who coded against it.
 type CoverJob struct {
-	ID     string
-	Kind   string
-	Status string
-	Runner string
-	Model  string
+	ID         string
+	Kind       string
+	Status     string
+	Runner     string
+	Model      string
+	CreatedAt  time.Time
+	StartedAt  *time.Time
+	FinishedAt *time.Time
+	Outcome    string
 	// Covers are the requirement IDs the job was started with.
 	Covers []string
 }
@@ -613,7 +617,8 @@ func (s *Store) CoverJobs(repo, id string) ([]CoverJob, error) {
 
 // coverJobs is CoverJobs with an extra condition on the jobs row (and, "" = none).
 func (s *Store) coverJobs(repo, id, and string) ([]CoverJob, error) {
-	rows, err := s.db.Query(`SELECT id, kind, status, runner, model, covers, cover_contract FROM jobs WHERE repo_path=? AND cover_contract<>''
+	rows, err := s.db.Query(`SELECT id, kind, status, runner, model, covers, cover_contract, created_at, started_at, finished_at, outcome
+		FROM jobs WHERE repo_path=? AND cover_contract<>''
 		AND kind IN ('fix','general') `+and+` ORDER BY created_at, id`, repo)
 	if err != nil {
 		return nil, err
@@ -623,7 +628,10 @@ func (s *Store) coverJobs(repo, id, and string) ([]CoverJob, error) {
 	for rows.Next() {
 		var j CoverJob
 		var covers, cc string
-		if err := rows.Scan(&j.ID, &j.Kind, &j.Status, &j.Runner, &j.Model, &covers, &cc); err != nil {
+		var created int64
+		var started, finished sql.NullInt64
+		if err := rows.Scan(&j.ID, &j.Kind, &j.Status, &j.Runner, &j.Model, &covers, &cc,
+			&created, &started, &finished, &j.Outcome); err != nil {
 			return nil, err
 		}
 		var c CoverContract
@@ -632,6 +640,7 @@ func (s *Store) coverJobs(repo, id, and string) ([]CoverJob, error) {
 		}
 		if c.ChecklistID == id {
 			j.Covers = SplitNames(covers)
+			j.CreatedAt, j.StartedAt, j.FinishedAt = time.Unix(created, 0).UTC(), convTS(started), convTS(finished)
 			out = append(out, j)
 		}
 	}
