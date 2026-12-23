@@ -172,6 +172,9 @@ const usage = `usage: agent-jobs <command> [flags]
                                            holds only the session bound by hook bind
   hook bind  --agent A                     SessionStart hook of the orchestrator session (JSON on
                                            stdin): binds it and reminds of finished jobs needing outcomes
+  findings --agent A [--status S] [--source P] [--json]
+  finding set --agent A <id> taken|kept|dismissed|open [--note T] [--ref R]
+  watcher import --agent A --input FILE [--read-through RFC3339]
   hook brief-reminder --agent A            UserPromptSubmit hook of the orchestrator session (JSON
                                            on stdin): pending checklist and job-outcome reminders;
                                            never blocks
@@ -296,6 +299,12 @@ func main() {
 		err = cmdMilestone(args)
 	case "schedules":
 		err = cmdSchedules(args)
+	case "findings":
+		err = cmdFindings(args)
+	case "finding":
+		err = cmdFinding(args)
+	case "watcher":
+		err = cmdWatcher(args)
 	case "checks":
 		err = cmdChecks(args)
 	case "check":
@@ -726,6 +735,9 @@ func cmdStatus(args []string) error {
 			return err
 		}
 		if err := printHeartbeat(m); err != nil {
+			return err
+		}
+		if err := printWatcher(m); err != nil {
 			return err
 		}
 		printHTTPAPI(m)
@@ -1564,12 +1576,14 @@ func cmdDaemon(args []string) error {
 		// Heartbeat (off by default): the Go gate, then at most one small-model decision in the
 		// background, so a slow decision never delays the next tick.
 		m.StartHeartbeat(ctx)
+		m.StartWatcher(ctx)
 	})
 	// Jobs run in their own sessions: stopping the daemon does not touch them. A daily run
 	// in progress stops between jobs (ctx) and is waited for before the store closes.
 	m.Log.Printf("daemon stopping; running jobs keep running")
 	m.WaitDaily()
 	m.WaitHeartbeat()
+	m.WaitWatcher()
 	m.WaitNotifySinks()
 	<-httpDone
 	return nil
@@ -2396,16 +2410,16 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener fu
 	if sub == "brief-reminder" {
 		type answer struct {
 			line string
-			// emission is the pending-outcome block inside line; it holds the dedupe state lock until this
-			// goroutine commits it after line reached stdout, or releases it.
-			emission *jobs.HookEmission
-			warn     string
-			err      error
+			// The emission holds the reminder state lock until the caller commits or releases it.
+			emission      *jobs.HookEmission
+			recordWatcher func() error
+			warn          string
+			err           error
 		}
 		done := make(chan answer, 1)
 		go func() {
-			line, em, warn, err := briefReminder(args[1:], stdin, briefReminderOpener)
-			done <- answer{line, em, warn, err}
+			line, em, record, warn, err := briefReminder(args[1:], stdin, briefReminderOpener)
+			done <- answer{line, em, record, warn, err}
 		}()
 		var a answer
 		select {
@@ -2429,8 +2443,15 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener fu
 				// Not delivered: nothing is recorded, so the next run injects the block again.
 				a.emission.Release()
 				fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err)
-			} else if err := a.emission.Commit(); err != nil {
-				fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err, "(emission not recorded)")
+			} else {
+				if err := a.emission.Commit(); err != nil {
+					fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err, "(emission not recorded)")
+				}
+				if a.recordWatcher != nil {
+					if err := a.recordWatcher(); err != nil {
+						fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err)
+					}
+				}
 			}
 		default:
 			a.emission.Release()
@@ -2469,26 +2490,20 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener fu
 			return fail(err)
 		}
 		defer m.Close()
-		if err := m.BindHookSession(in, os.Getenv("TMUX_PANE")); err != nil {
-			return fail(err)
-		}
-		// SessionStart stdout becomes context, including after a restart or compaction.
-		em, err := m.PendingOutcomeReminder(in.SessionID)
-		switch {
-		case err != nil:
-			fmt.Fprintln(stderr, "agent-jobs hook bind:", err, "(no pending-outcome reminder)")
-		case em != nil:
-			if _, err := fmt.Fprintln(stdout, em.Text); err != nil {
-				// Not delivered: nothing is recorded, so the next run injects the block again.
-				em.Release()
+		if m.WatcherHookInDirectory(in.Cwd) {
+			if err := m.StartHookEpoch(in.SessionID); err != nil {
 				fmt.Fprintln(stderr, "agent-jobs hook bind:", err)
-			} else {
-				m.RecordInjection(jobs.InjectPendingOutcome, em.Text)
-				if err := em.Commit(); err != nil {
-					fmt.Fprintln(stderr, "agent-jobs hook bind:", err, "(emission not recorded)")
-				}
 			}
+		} else {
+			if err := m.BindHookSession(in, os.Getenv("TMUX_PANE")); err != nil {
+				return fail(err)
+			}
+			// SessionStart stdout becomes context, including after a restart or compaction.
+			em, err := m.PendingOutcomeReminder(in.SessionID)
+			writeBindReminder(m, stdout, stderr, jobs.InjectPendingOutcome, em, err)
 		}
+		em, err := m.WatcherPromptReminder(in.SessionID, in.Cwd, nil)
+		writeBindReminder(m, stdout, stderr, jobs.InjectWatcher, em, err)
 		return 0
 	}
 	in, err := jobs.ParseStopHookInput(stdin)
@@ -2643,57 +2658,91 @@ var briefReminderTimeout = 2 * time.Second
 // briefReminderOpener opens the store for the brief reminder (replaced in tests).
 var briefReminderOpener = openReadOnly
 
+func writeBindReminder(m *jobs.Manager, stdout, stderr io.Writer, category string, em *jobs.HookEmission, err error) {
+	switch {
+	case err != nil:
+		label := strings.TrimPrefix(category, "hook:")
+		fmt.Fprintln(stderr, "agent-jobs hook bind:", err, "(no "+label+" reminder)")
+	case em != nil:
+		if _, err := fmt.Fprintln(stdout, em.Text); err != nil {
+			em.Release()
+			fmt.Fprintln(stderr, "agent-jobs hook bind:", err)
+		} else {
+			m.RecordInjection(category, em.Text)
+			if err := em.Commit(); err != nil {
+				fmt.Fprintln(stderr, "agent-jobs hook bind:", err, "(emission not recorded)")
+			}
+		}
+	}
+}
+
 // briefReminder is `hook brief-reminder`: reminder lines (UserPromptSubmit stdout becomes context),
 // "" for a session other than the bound one.
 //
-// The returned emission (nil when there is no pending-outcome block) is part of line and holds the dedupe
-// state lock: the caller commits it once line reached stdout, or releases it.
-func briefReminder(args []string, stdin io.Reader, opener func(string) (*jobs.Manager, error)) (string, *jobs.HookEmission, string, error) {
+// The returned emission holds the dedupe state lock for the pending-outcome and watcher blocks.
+// The caller commits it when line reaches stdout or releases it on failure.
+func briefReminder(args []string, stdin io.Reader, opener func(string) (*jobs.Manager, error)) (string, *jobs.HookEmission, func() error, string, error) {
 	fs := flag.NewFlagSet("hook brief-reminder", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	agent := agentFlag(fs)
 	pos, err := parse(fs, args)
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
 	if len(pos) > 0 {
-		return "", nil, "", errors.New("no positional arguments")
+		return "", nil, nil, "", errors.New("no positional arguments")
 	}
 	in, err := jobs.ParseUserPromptInput(stdin)
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
 	m, err := opener(*agent)
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
 	defer m.Close()
 	line, err := m.BriefReminder(in)
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
-	em, err := m.PendingOutcomeReminder(in.SessionID)
-	if err != nil {
-		warn := fmt.Sprintf("agent-jobs hook brief-reminder: %v (no pending-outcome reminder)", err)
-		if rerr := recordInjection(*agent, jobs.InjectBriefReminder, line); rerr != nil {
+	em, pendingErr := m.PendingOutcomeReminder(in.SessionID)
+	watch, watchErr := m.WatcherPromptReminder(in.SessionID, in.Cwd, em)
+	pendingLine, watchLine := em.Line(), watch.Line()
+	warn := ""
+	// The hook holds a read-only store. Recording context bytes uses a best-effort separate write.
+	rerr := errors.Join(recordInjection(*agent, jobs.InjectBriefReminder, line),
+		recordInjection(*agent, jobs.InjectPendingOutcome, pendingLine))
+	if pendingErr != nil {
+		warn = fmt.Sprintf("agent-jobs hook brief-reminder: %v (no pending-outcome reminder)", pendingErr)
+		if rerr != nil {
 			warn += "; " + rerr.Error()
 		}
-		return line, nil, warn, nil
-	}
-	// The hook holds a read-only store: what it injects is recorded (#170) by a short separate write
-	// that is skipped, never waited for, when the store is busy.
-	warn := ""
-	if rerr := errors.Join(recordInjection(*agent, jobs.InjectBriefReminder, line),
-		recordInjection(*agent, jobs.InjectPendingOutcome, em.Line())); rerr != nil {
+	} else if rerr != nil {
 		warn = "agent-jobs hook brief-reminder: " + rerr.Error()
 	}
-	if line == "" {
-		return em.Line(), em, warn, nil
+	if watchErr != nil {
+		if warn != "" {
+			warn += "\n"
+		}
+		warn += fmt.Sprintf("agent-jobs hook brief-reminder: %v (no watcher reminder)", watchErr)
 	}
-	if em != nil {
-		line += "\n" + em.Text
+	for _, next := range []string{pendingLine, watchLine} {
+		if next == "" {
+			continue
+		}
+		if line != "" {
+			line += "\n"
+		}
+		line += next
 	}
-	return line, em, warn, nil
+	if em == nil {
+		em = watch
+	}
+	var recordWatcher func() error
+	if watchLine != "" {
+		recordWatcher = func() error { return recordInjection(*agent, jobs.InjectWatcher, watchLine) }
+	}
+	return line, em, recordWatcher, warn, nil
 }
 
 // recordInjection counts text a hook added to the session's context. The write is best effort (a busy

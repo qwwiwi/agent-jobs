@@ -211,7 +211,11 @@ func inboxEventID(ref string) string {
 // (notifyCommandBufferMax), so a loud helper costs no memory; the program's own exit decides the
 // outcome, never a child that still holds the output open.
 func runNotifyCommand(argv []string, line string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), NotifyCommandTimeout)
+	return runNotifyCommandContext(context.Background(), argv, line)
+}
+
+func runNotifyCommandContext(parent context.Context, argv []string, line string) error {
+	ctx, cancel := context.WithTimeout(parent, NotifyCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

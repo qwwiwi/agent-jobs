@@ -368,9 +368,11 @@ type HookEmission struct {
 	// Text is the block to print.
 	Text string
 
-	tx   *hookStateTx // nil: the state was unavailable (fail open), so nothing can be recorded
-	kind string
-	rec  hookEmitRecord
+	tx         *hookStateTx // nil: the state was unavailable (fail open), so nothing can be recorded
+	kind       string
+	rec        hookEmitRecord
+	additional map[string]hookEmitRecord
+	force      bool
 }
 
 // Line returns the text of e, "" for a nil emission (nothing to inject).
@@ -392,6 +394,9 @@ func (e *HookEmission) Commit() error {
 		e.tx.st.Kinds = map[string]hookEmitRecord{}
 	}
 	e.tx.st.Kinds[e.kind] = e.rec
+	for kind, rec := range e.additional {
+		e.tx.st.Kinds[kind] = rec
+	}
 	return e.tx.save()
 }
 
@@ -408,20 +413,29 @@ func (e *HookEmission) Release() {
 // same jobs reappearing later count as a change. The returned emission (Text unset) holds the state lock
 // until Commit or Release. When the state cannot be read the block is emitted (the error is logged)
 // and cannot be recorded. A failed epoch reset (BindHookSession) forces the next block out.
-func (m *Manager) planHook(sessionID, kind, hash string) *HookEmission {
+func (m *Manager) planHook(sessionID, kind, hash string, previous ...*HookEmission) *HookEmission {
 	now := m.Now()
 	force := m.forceHookSnapshot.Swap(false)
-	if hash == "" && !m.hookRecordHasState(sessionID, kind) {
-		// Nothing pending and nothing to forget: write no file (the prompt hook is otherwise read-only).
-		return nil
-	}
-	tx, err := m.lockHookState(sessionID)
-	if err != nil {
-		m.logf("hook dedupe: %v (emitting)", err)
-		if hash == "" {
+	var tx *hookStateTx
+	var owner *HookEmission
+	if len(previous) > 0 && previous[0] != nil && previous[0].tx != nil {
+		owner = previous[0]
+		tx = owner.tx
+		force = force || owner.force
+	} else {
+		if hash == "" && !m.hookRecordHasState(sessionID, kind) {
+			// Nothing pending and nothing to forget: write no file.
 			return nil
 		}
-		return &HookEmission{}
+		var err error
+		tx, err = m.lockHookState(sessionID)
+		if err != nil {
+			m.logf("hook dedupe: %v (emitting)", err)
+			if hash == "" {
+				return nil
+			}
+			return &HookEmission{}
+		}
 	}
 	rec, ok := tx.st.Kinds[kind]
 	if hash == "" {
@@ -434,15 +448,27 @@ func (m *Manager) planHook(sessionID, kind, hash string) *HookEmission {
 				m.logf("hook dedupe: %v", err)
 			}
 		}
-		tx.close()
+		if owner == nil {
+			tx.close()
+		}
 		return nil
 	}
 	if !force && ok && rec.Epoch == tx.st.Epoch && rec.Hash == hash && rec.Invalid == tx.invalid &&
 		now.Sub(time.Unix(rec.LastEmitted, 0)) < m.Config().Hooks.RepeatAfter() {
-		tx.close()
+		if owner == nil {
+			tx.close()
+		}
 		return nil
 	}
-	return &HookEmission{tx: tx, kind: kind, rec: hookEmitRecord{Epoch: tx.st.Epoch, Hash: hash, LastEmitted: now.Unix(), Invalid: tx.invalid}}
+	rec = hookEmitRecord{Epoch: tx.st.Epoch, Hash: hash, LastEmitted: now.Unix(), Invalid: tx.invalid}
+	if owner != nil {
+		if owner.additional == nil {
+			owner.additional = make(map[string]hookEmitRecord)
+		}
+		owner.additional[kind] = rec
+		return &HookEmission{}
+	}
+	return &HookEmission{tx: tx, kind: kind, rec: rec, force: force}
 }
 
 func (m *Manager) logf(format string, args ...any) {

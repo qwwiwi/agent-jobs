@@ -84,6 +84,9 @@ type Manager struct {
 	mergeMu     sync.Mutex
 	mergeChecks map[string]mergeCheck // job ID -> its last merge-tree result (MergeNote)
 
+	watcherMu sync.Mutex
+	watcherWG sync.WaitGroup
+
 	hbMu sync.Mutex     // held while a heartbeat started by StartHeartbeat runs
 	hbWG sync.WaitGroup // that heartbeat's goroutine (WaitHeartbeat)
 
@@ -148,11 +151,18 @@ func Open(agent string) (*Manager, error) {
 		_ = st.Close()
 		return nil, fmt.Errorf("resolve own binary: %w", err)
 	}
-	return &Manager{
+	m := &Manager{
 		Agent: agent, StateDir: dir, Cfg: cfg, Store: st, SelfBin: self,
 		Now: time.Now, KillGrace: 10 * time.Second, Brain: br, MemoryTimeout: MemoryNotesTimeout,
 		Log: log.New(os.Stderr, "agent-jobs["+agent+"] ", log.LstdFlags),
-	}, nil
+	}
+	if cfg.Watcher.Enabled {
+		if err := m.initWatcher(); err != nil {
+			_ = m.Close()
+			return nil, err
+		}
+	}
+	return m, nil
 }
 
 // OpenReadOnly opens an existing state for reads only (store.OpenReadOnly): it creates no directory or

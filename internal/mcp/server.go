@@ -91,6 +91,8 @@ var toolDefs = []toolDef{
 	{"notify_owner", addNotifyOwner},
 	{"check_add", addCheckAdd},
 	{"check_list", addCheckList},
+	{"finding_list", addFindingList},
+	{"finding_set", addFindingSet},
 	{"check_set", addCheckSet},
 	{"check_remove", addCheckRemove},
 	{"check_mark", addCheckMark},

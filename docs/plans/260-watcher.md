@@ -1,6 +1,6 @@
-# #286: the watcher – nothing gets forgotten (dialogue, tasks, brief)
+# #260: the watcher – nothing gets forgotten (dialogue, tasks, brief)
 
-Status: proposal (design only, no product code). Base: `5b881d6`. Author: research job 261223-103640-6b5a.
+Status: S1 implemented. S2–S5 planned. Design base: `5b881d6`.
 
 ## 1. Goal and the three things it follows
 
@@ -16,17 +16,11 @@ three things and puts what it finds into one list:
 One setting switches it on, one table holds the findings of all three parts, one wake line tells the
 orchestrator session. A finding never closes, approves or starts anything.
 
-It replaces a private Python implementation (a watcher script of about 900 lines and a register audit of
-about 1 700) that works in production. Its guarantees are kept; section 7 lists what is ported and dropped.
-
 ## 2. The design in one page
 
 - **Everything runs in the daemon (Go). No job is started.** The model pass of part A is one `claude -p`
   call with no tools and one turn, the pattern of the heartbeat decision call (`HeartbeatArgs`,
-  `internal/jobs/heartbeat.go:490`): the batch goes in on stdin, one JSON object comes back on stdout. The
-  private version started an agent-jobs job that read one file and wrote one file; a tool-less call does the
-  same with no job start cost, no findings file to authenticate, and nothing an injected instruction could
-  use.
+  `internal/jobs/heartbeat.go:490`): the batch goes in on stdin and one JSON object comes back on stdout.
 - **Findings live in a new table `watcher_findings`** of the agent's own job database, next to
   `intentions` and `checks`. They are read and judged with two MCP tools, `finding_list` and `finding_set`.
 - **Reminders reuse the two existing channels**: a `[jobs:watcher]` block in the orchestrator's prompt hook
@@ -36,6 +30,8 @@ about 1 700) that works in production. Its guarantees are kept; section 7 lists 
   Both carry ids and fixed words only.
 - **An external register stays possible**: config `watcher.command` runs a program once per new finding with
   the finding as JSON on stdin (the rules of `notify.command`: an argv, no shell, 10 s, process group killed).
+  Failed exports retry on a subsequent tick. Use the finding id for idempotent delivery if a process
+  exits after acting on the finding or if the daemon stops before saving the receipt.
 - **Config**: `{"watcher": {"enabled": true}}` and nothing else for the defaults.
 
 ```
@@ -55,7 +51,7 @@ approved checklist rows ─► cover check ────────────�
 
 | Source | Exists without setup | Who said it | Weak point | Verdict |
 |---|---|---|---|---|
-| Claude Code session transcripts (`<claude config>/projects/<project>/<session>.jsonl`; the path rule is already in `internal/jobs/resume.go:78`) | yes, for every agent that runs in Claude Code | a field of the JSONL record (`type` / `message.role`), never text | everything typed at the prompt is `user`: lines the daemon types, schedule prompts, and, behind a chat bridge, messages of whoever the bridge lets in. Replies sent through a tool (a chat reply tool) are tool input, not assistant text | **default** |
+| Claude Code session transcripts (`<claude config>/projects/<project>/<session>.jsonl`; see `internal/jobs/resume.go:78`) | yes, for every agent that runs in Claude Code | record type and origin (3.2) | a channel needs an owner mapping | **default** |
 | A journal in a documented line format (3.3) | no: the agent's channel must write it | the `role` field the exporter sets from the channel's own sender id | one more moving part; the exporter is trusted | **option**, the right one behind a chat bridge |
 | What agent-jobs records today | yes | – | it records no dialogue: briefs and titles are the orchestrator's words to jobs, `brief/BRIEF.md` is one order, the `UserPromptSubmit` hook sees a `prompt` but nothing of the agent's side, and no hook reads `transcript_path` (`hookInput`, `internal/jobs/ownerwaits.go:48`) | not a source of dialogue; used as **context** (3.4) |
 
@@ -67,21 +63,23 @@ project directory of config `orchestrator_dir` (the key the owner-waits hook alr
 user, opened without following a link. With `orchestrator_dir` empty and no `journal_dir`, part A is off and
 says so in `status` (`dialogue: off, set orchestrator_dir or watcher.journal_dir`); parts B and C still run.
 
-An entry is one JSONL record:
+An entry is one JSONL record. A `user` record carries `origin`: `{"kind":"human"}` for text typed
+at the prompt, `{"kind":"channel","server":"NAME"}` for a channel MCP message (also `isMeta: true`),
+or `{"kind":"task-notification"}` for machine lines. Tool results have no origin. A message received
+mid-turn is an `attachment` record with `attachment.type: "queued_command"`,
+`attachment.commandMode: "prompt"` and the origin in `attachment.origin`.
 
-- speaker `agent`: record type `assistant`, only its `text` content blocks (no thinking, no tool input);
-- speaker `owner`: record type `user` whose content is a string or `text` blocks; records that carry a
-  `tool_result` block, meta records, compaction summaries and sidechain records are skipped;
-- speaker `system`: a `user` record whose text starts with a tag the daemon itself types (`[jobs:`,
-  `[agent-jobs]`, a schedule tag `[<agent>:`). Such an entry is shown to the model as context and can never
-  carry a finding. Text can only move itself from `owner` down to `system`, never up.
-- key: the record's `uuid` (a resumed session that copies history keeps the uuids, so nothing is read twice);
-  time: its `timestamp`.
-
-What «owner» means here is «whoever can type into the orchestrator's prompt». For a session the owner types
-into, that is the owner. Behind a bridge that types other people's messages into the prompt it is not, and
-the agent's replies are tool calls the transcript reader does not treat as speech: such an installation
-uses the journal.
+- Speaker `owner`: origin kind `human` in either record type. An originless plain string counts as owner
+  only if no record in the session has an origin field (older Claude Code versions).
+- Speaker `system`: human-origin lines typed by the daemon still use its leading tag (`[jobs:`,
+  `[agent-jobs]`, a schedule tag `[<agent>:`). Task notifications are machine lines.
+- Speaker `agent`: assistant text blocks and, with `watcher.channel` configured, the `text` input of
+  `mcp__<server>__reply`.
+- With `watcher.channel` set, a channel-origin record is `owner` only if its origin server matches the
+  configured server and its leading channel tag names the configured `user_id`. Other senders are
+  `other`. Without a mapping, channel-origin messages are `other`.
+- Skip tool results, compaction summaries, sidechains and unrelated meta records. Use the record's
+  `uuid` as its key and `timestamp` as its time.
 
 ### 3.3 Option: a journal in a documented format
 
@@ -98,9 +96,8 @@ counted in `status`. The directory must not be writable by group or others (the 
 
 ### 3.4 Why the speaker cannot be faked by text
 
-- The speaker is always a field of the record (transcript: the record type; journal: `role`), never a
-  header-looking line inside text. Quoted or forwarded words stay inside the `text` of the entry that
-  carries them.
+- The speaker comes from transcript metadata or the journal's `role` field. Only a configured
+  channel origin makes its leading sender tag eligible for owner attribution. Quoted or forwarded words stay inside their entry's `text` field.
 - The batch the model reads is built by the daemon: every entry is one JSON string value inside a JSON
   array, so text cannot open a new entry. The model's answer names an entry by `entry` id and `side`; the
   daemon compares both with the record and refuses a finding whose side is not the record's (`bad side`).
@@ -115,8 +112,7 @@ a secret can never be a quote. The batch ends with a `RECORDS` block the model u
 taken up: titles of jobs queued since the oldest entry of the batch, open intentions, open milestone task
 titles (at most 60 lines, each cut to 80 characters). The prompt says all of it is data.
 
-The model answers `{"findings": [{"kind", "entry", "side", "quote", "who", "to", "what", "due"}], "notes": []}`;
-the brief of the private version is ported with kinds reduced to three and language-neutral examples.
+The model answers `{"findings": [{"kind", "entry", "side", "quote", "who", "to", "what", "due"}], "notes": []}`.
 
 ## 4. Output: one place for findings
 
@@ -127,7 +123,7 @@ the brief of the private version is ported with kinds reduced to three and langu
 | intentions (`intention_add`, table `intentions`) | where the orchestrator puts a finding it takes: `finding_set` `taken` with `ref: "intention 7"` | an intention is the agent's own goal in its own words, and `idle_pick` types its text into the session; a model-read quote must never be typed |
 | shared-brain notes and tasks (`memory_write`, `task_create`) | the orchestrator may create a task from a finding by hand | remote, optional («brain not configured»), no job or commit fields, no state the daemon can close |
 | checks (`check_add`, `check_mark`) | the delivery code is the template for the wake line | a check is a cron with a mark, not a list of items |
-| `notify_owner` | not used | its line is meant to be relayed to the owner; a watcher line is for the orchestrator and must not be relayed. The private version sent its wake through `notify-owner` with a text saying «not for the owner»: a tag of its own says it by construction |
+| `notify_owner` | not used | its line is meant to be relayed to the owner; a watcher line is for the orchestrator and must not be relayed. |
 | `[jobs:pending-outcome]` hook block | the block next to which `[jobs:watcher]` is emitted, same code path | it drops a job silently after 7 days (`Store.PendingOutcomes`, `internal/store/store.go:1208`); `unjudged` starts exactly there |
 | wake statistics (`WakeCategories`, `InjectionCategories`, `internal/jobs/wakes.go:44`) | new categories `watcher` and `hook:watcher`, so `wake_stats` measures the watcher's own noise | – |
 
@@ -169,7 +165,7 @@ main_sha, merged_seen_at, checked_at)`.
   A finding named before rides along only next to a new one and only 24 hours later. A new dialogue finding
   without a time does not wake; the hook block shows it at the next prompt. Only a line tmux accepted is
   remembered; a failed send is tried again at the next tick. With `notify_tmux_target` empty there is no
-  wake line and the hook block is the channel.
+  wake line. The hook block is available within `orchestrator_dir` for a hook-only setup.
 - `finding_list` returns the quote and the model's line as `untrusted_quote` and `untrusted_model_what`
   (the naming of `heartbeat_get`'s `untrusted_model_reason`). `finding_set` moves a finding to `taken`
   (optional `ref`), `kept` (the promise was kept or the thing is fine; optional `note` as evidence),
@@ -208,10 +204,7 @@ day. Parts B and C use no model and go on. The error text of the call is never s
 special case is built on it.
 
 **Cost caps.** Per call `max_budget_usd` (default 0.5, at most 2) and `timeout_seconds` (default 300, at most
-900); per day `daily_max_passes`. One call is at most 120 KB of dialogue plus the brief. Measured for the
-private version on three real days (860 KB of journal, a job-based pass on a mid-size model): 92 000 to
-194 000 tokens a day, about 0.45 token per journal byte. The tool-less call drops the per-job start cost; its
-own token use is to be measured in slice 2.
+900); per day `daily_max_passes`. One call is at most 120 KB of dialogue plus the brief. Token use will be measured in slice 2.
 
 **Model.** `watcher.model`, default `sonnet`, any claude alias or id; an `openrouter:` model is refused at
 config load (the dialogue goes only where the session's own model already runs).
@@ -239,7 +232,7 @@ differs from `base_commit`.
 | `wip` | finished under 48 hours ago; on a remote branch other than main (a pull request holds it); on the branch of an open milestone | no |
 | `unknown` | anything in doubt: no result ref, git failed, main not fresh, a partial match | no |
 
-Rules kept from the private audit:
+Audit rules:
 
 - **Never «lost» on a doubt.** «In main» is asked in this order: ancestry or an equal tree (`shippedOn`,
   `internal/jobs/mergegate_shipped.go:287`); every commit patch-equivalent in main (`git cherry`); the lines
@@ -265,7 +258,7 @@ Rules kept from the private audit:
 command prints one commit on stdout, argv only, 20 s; its last good answer is believed for 36 hours). No
 entry: no `undeployed`, never an alarm.
 
-Dropped from B: `claims-prod` (it compared a free-text «next» field of a private register; agent-jobs has no
+Dropped from B: `claims-prod` (it compared a free-text «next» field; agent-jobs has no
 such claim, and its closest form, a milestone closed as done, is the milestone `lost` above), pull-request
 lookups through `gh` (replaced by «is on a remote branch», which needs no network API), the deploy snapshot
 over ssh and the page reader (both become a user's `command`), the revert reader, the multi-clone logic and
@@ -307,7 +300,7 @@ checklist findings a run.
 - **Nothing is sent outside.** The watcher has no network code. Its only outbound paths are the model call
   through the user's own `claude`, the opt-in `git fetch`, and the user's own `watcher.command` and
   `deployed` commands. The read-only HTTP API does not serve findings.
-- **Checks of a proposal** (all kept from the private version): the entry is one of this batch; the quote is
+- **Checks of a proposal**: the entry is one of this batch; the quote is
   12 to 400 characters and present in that one entry (tags, emphasis marks and spacing aside); the side is
   the record's and allowed for the kind; no earlier finding stands on overlapping words of the same entry;
   a time counts only after the entry (a `client-promise` up to a week before) and within 30 days, and when
@@ -337,13 +330,16 @@ checklist findings a run.
 
 **Moving the existing installation without losing findings**
 
-1. The private exporter writes (or a ten-line converter copies) its entries into the documented journal
+1. The exporter writes (or a ten-line converter copies) its entries into the documented journal
    format with the same message ids; `watcher.journal_dir` points there.
 2. `agent-jobs watcher import --agent A --input findings.jsonl --read-through <RFC 3339>`: one finding per
    line with its source, word, entry id, quote, times, status and note. Each is stored with its own status
-   (so a dismissed one still refuses its repeat), marked as named already (no wake), and every journal entry
-   up to `--read-through` counts as read. The command is idempotent by key and refuses inside a job.
-3. `watcher.command` points at a script that appends each new finding to the private register, if that
+   (so a dismissed one still refuses its repeat) and marked as already named. A key can be
+   supplied or derived from the source references. For dialogue, provide the quote span when known.
+   With `--read-through`, entries in the configured journal at or before that time count as read. Findings
+   and read marks commit together. The command is idempotent by key and refuses inside a job.
+   Include `exported_at` on a finding already delivered to the configured external register.
+3. `watcher.command` points at a script that appends each new finding to the external register, if that
    register stays the place of triage; otherwise it is left empty and triage moves to `finding_set`.
 4. The old timer is stopped, then `watcher.enabled` is set. The first audit run is a baseline, so the old
    audit's open findings (imported in step 2) are not opened twice.
@@ -358,6 +354,7 @@ checklist findings a run.
 |---|---|---|
 | `enabled` | `false` | the one setting |
 | `parts` | `["dialogue", "audit", "checklist"]` | which parts run |
+| `channel` | unset | optional `{"server": "...", "user_id": "..."}` for channel MCP attribution (3.2); both fields are required |
 | `journal_dir` | `""` | a documented journal instead of the transcripts of `orchestrator_dir` |
 | `model` | `"sonnet"` | claude only |
 | `max_budget_usd` / `timeout_seconds` | `0.5` (≤ 2) / `300` (≤ 900) | one model call |
@@ -480,32 +477,22 @@ result ref `refs/agent-jobs/jobs/<id>` (`finish.go:972`); «the daemon does not 
 (`mergegate_shipped.go:23`) and the disabled ssh command and credential helper (`wrapper.go:1480`); the
 minute-tick callers (`cmd/agent-jobs/main.go:1560-1566`); no occurrence of «PROMISES» anywhere; no handling
 of a used-up subscription anywhere; the release procedure (`docs/RELEASING.md`, `changelog.d/README.md`).
-Read in the private sources: the design, the model brief, the timer and the core of the watcher script.
-
-Reported by two read-only search subagents and only spot-checked: field and column names of the job row,
-milestone task statuses, gate tables, the checklist row format, the schedule fields.
-
-Inferred, to be pinned by tests or measurement in the slices: the record shapes of a Claude Code transcript
-(3.2; the session files could not be opened from the design job); that a resumed session keeps record
-uuids; the token use of the tool-less call; that a 120 KB batch in one turn finds as well as the job-based
-pass did; the line counts of section 10.
+Section 3.2 records the observed Claude Code transcript shapes. Slice 2 will verify UUID
+retention on resume and measure token use and batch quality.
 
 ## 12. Open decisions
 
 1. **Model pass as a daemon call or as a job.** Recommendation: the daemon call (section 2). Take the job
    only if slice 2's measurement shows one turn misses what the multi-turn pass found.
-2. **Default model.** Recommendation: `sonnet`, as the heartbeat uses and the private version measured;
-   try the smallest model in slice 2 on the same three days and switch the default only if precision holds.
-3. **Replies sent through a tool.** A bridged agent promises in tool calls. Recommendation: not in v0.9.0;
-   such an installation writes a journal. A later key `watcher.reply_tools` could name tools whose text
-   input counts as agent speech.
+2. **Default model.** Recommendation: `sonnet`, as the heartbeat uses. Slice 2 can compare it with a smaller model.
+3. **Channel speech.** Use the configured channel origin and reply tool from section 3.2.
 4. **Fetch.** Recommendation: off by default with the `FETCH_HEAD` freshness rule; the existing
-   installation sets `fetch: true`. Without either, a repository nobody fetches is `unknown` for ever, and
-   `status` says so.
+   installation may set `fetch: true`. A repository nobody fetches will remain `unknown`, as shown in
+   `status`.
 5. **Work pushed and never merged.** In v0.9.0 a result on a remote branch is `wip` without limit, since no
    pull-request API is asked. Recommendation: accept; add a word `unmerged` after 14 days if real cases show.
 6. **Reverts and several clones of one repository.** Recommendation: leave out; a reverted merge reads as
-   merged, and each clone is its own repository. Both were late additions of the private audit.
+   merged, and each clone is its own repository.
 7. **Backfill.** Recommendation: none; a new installation reads the last 24 hours, a moved one imports.
 8. **Baseline for part C.** Recommendation: no baseline, but only checklists approved in the last 45 days
    and 20 findings a run; a baseline would hide the uncovered rows the part exists for.

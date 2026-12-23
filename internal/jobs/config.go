@@ -57,6 +57,7 @@ var Kinds = []string{"review", "fix", "research", "general", KindSlicing, KindJu
 
 // Config is the per-agent configuration, read from <state>/config.json (all fields optional).
 type Config struct {
+	Watcher WatcherConfig `json:"watcher"`
 	// OwnerRulesPath is the owner's permanent rules file (≤8 KB) glued into every brief.
 	// Default: <state>/owner-rules.md. A job refuses to start if it is unreadable or too big.
 	OwnerRulesPath string `json:"owner_rules_path"`
@@ -562,7 +563,7 @@ func LoadConfig(stateDir string) (Config, error) {
 }
 
 func parseConfig(stateDir string, b []byte) (Config, error) {
-	var c Config
+	c := Config{Watcher: defaultWatcherConfig()}
 	var rawOpenRouter json.RawMessage
 	if b != nil {
 		if err := json.Unmarshal(b, &c); err != nil {
@@ -732,6 +733,9 @@ func parseConfig(stateDir string, b []byte) (Config, error) {
 		return c, fmt.Errorf("config.json: %w", err)
 	}
 	if err := c.Hooks.validate(); err != nil {
+		return c, fmt.Errorf("config.json: %w", err)
+	}
+	if err := c.Watcher.validate(); err != nil {
 		return c, fmt.Errorf("config.json: %w", err)
 	}
 	if err := c.Heartbeat.validate(); err != nil {

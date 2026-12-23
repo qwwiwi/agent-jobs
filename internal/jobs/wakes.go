@@ -29,6 +29,7 @@ const (
 	WakeSchedule    = "schedule"
 	WakeCheckMissed = "check-missed"
 	WakeHeartbeat   = "heartbeat"
+	WakeWatcher     = "watcher"
 )
 
 // Categories of a hook injection (text added to the session's context; not a wake).
@@ -38,13 +39,14 @@ const (
 	InjectStop           = "hook:stop"
 	InjectMergeGate      = "hook:merge-gate"
 	InjectSkillsPicker   = "hook:skills-picker"
+	InjectWatcher        = "hook:watcher"
 )
 
 // WakeCategories are the delivery categories, in the order the report lists them.
-var WakeCategories = []string{WakeJobDone, WakeNotifyOwner, WakeSchedule, WakeCheckMissed, WakeHeartbeat}
+var WakeCategories = []string{WakeJobDone, WakeNotifyOwner, WakeSchedule, WakeCheckMissed, WakeHeartbeat, WakeWatcher}
 
 // InjectionCategories are the hook injection categories.
-var InjectionCategories = []string{InjectBriefReminder, InjectPendingOutcome, InjectStop, InjectMergeGate, InjectSkillsPicker}
+var InjectionCategories = []string{InjectBriefReminder, InjectPendingOutcome, InjectStop, InjectMergeGate, InjectSkillsPicker, InjectWatcher}
 
 // recordWake stores one delivery that tmux accepted. A failure to store it is logged: counting never
 // fails or repeats a delivery. A retry of the same delivery (same ref) is not counted again.
@@ -272,8 +274,16 @@ func (m *Manager) retryHeldNotes() map[int64]bool {
 }
 
 // sendCounted is deliverCounted under tmux.lock with the delivery timeout (sendTmuxLocked).
-func (m *Manager) sendCounted(target, category, ref string, members []string, line string) error {
+func (m *Manager) sendCounted(target, category, ref string, members []string, line string, receipt ...func(store.Wake) error) error {
 	return m.withTmuxLock(func(ctx context.Context) error {
+		if len(receipt) != 0 {
+			// These callers use a fixed line and write the count with their acknowledgement.
+			if err := m.sendTmux(ctx, target, line); err != nil {
+				return err
+			}
+			return receipt[0](store.Wake{At: m.Now(), Kind: store.WakeDelivery, Category: category,
+				Bytes: len(Printable(line, 0)), BatchSize: len(members), Members: strings.Join(members, ","), Ref: ref})
+		}
 		return m.deliverCounted(ctx, target, category, ref, members, line)
 	})
 }

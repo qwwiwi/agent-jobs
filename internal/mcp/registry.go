@@ -80,6 +80,8 @@ var OrchestratorOnly = []string{
 	"check_list",
 	"check_set",
 	"check_remove",
+	"finding_list",
+	"finding_set",
 	// «Owner waits»: only the session that writes to the owner clears the pending record.
 	"owner_replied",
 	// The heartbeat's stored decisions (their reason is untrusted model text): the session reads them.

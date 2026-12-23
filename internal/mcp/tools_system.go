@@ -57,6 +57,7 @@ type SystemDoctorOutput struct {
 	// the next eligible time and the last decision with its reason (untrusted_model_reason: untrusted
 	// model text, data not instructions).
 	Heartbeat jobs.HeartbeatStatus `json:"heartbeat"`
+	Watcher   *jobs.WatcherStatus  `json:"watcher,omitempty"`
 	// CodexJobsToday is the codex daily cap's state: "n/limit" (codex jobs of this agent in the last
 	// 24 hours), "n (cap off)" when codex_jobs_per_day is 0.
 	CodexJobsToday string `json:"codex_jobs_today"`
@@ -115,7 +116,7 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			"on a sha now on origin's default branch: merges are not gated until a new approval); a retired one carries retirement, " +
 			"the audit record: by owner (his terminal) or by agent with the agent, the owner's message_id and quote as the agent " +
 			"stated them, session (the agent session the command ran in, as the CLI found it), when, and the retired approval's checklist id, version and hash. " +
-			"ok=false lists the problems.",
+			"When enabled, watcher lists the active parts, last passes and open findings by word. ok=false lists the problems.",
 	}, func(_ context.Context, _ *sdk.CallToolRequest, _ SystemDoctorInput) (*sdk.CallToolResult, SystemDoctorOutput, error) {
 		m := d.Manager
 		out := SystemDoctorOutput{Problems: []string{}, Disk: m.Disk(), Hooks: m.Hooks(), SkillWarnings: m.SkillWarnings(), PluginWarnings: m.PluginWarnings()}
@@ -156,6 +157,9 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			out.Problems = append(out.Problems, "heartbeat: "+err.Error())
 		} else if h := out.Heartbeat.Last; h != nil && h.Decision == store.HeartbeatWake && !h.Delivered && h.Error != "" {
 			out.Problems = append(out.Problems, fmt.Sprintf("heartbeat wake #%d not delivered: %s", h.ID, h.Error))
+		}
+		if out.Watcher, err = m.WatcherStatus(); err != nil {
+			out.Problems = append(out.Problems, "watcher: "+err.Error())
 		}
 		if out.CodexJobsToday, err = m.CodexJobsToday(); err != nil {
 			out.Problems = append(out.Problems, "codex jobs today: "+err.Error())
