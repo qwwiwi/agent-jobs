@@ -153,6 +153,8 @@ func TestWatcherWakeRetriedAfterTmuxRefusal(t *testing.T) {
 		t.Fatalf("refusal recorded as delivered: %v", err)
 	}
 	paneModeTmux(t, 0, "0")
+	now := m.Now()
+	m.Now = func() time.Time { return now.Add(time.Minute) }
 	wakeWatcher(t, m)
 	if got := wakeLines(t, m); len(got) != 1 || got[0] != "1" {
 		t.Fatalf("no retry: %v", got)
@@ -183,7 +185,7 @@ func TestPromiseBecomesOverdueOnce(t *testing.T) {
 	now := m.Now()
 	due := now.Add(time.Hour)
 	id := addFinding(t, m, store.Finding{Source: "dialogue", Word: "promise", Key: "promise", DueAt: &due})
-	if _, err := m.SetFinding(id, "taken", "", "external task"); err != nil {
+	if _, err := m.SetFinding(id, "taken", nil, new("external task")); err != nil {
 		t.Fatal(err)
 	}
 	wakeWatcher(t, m)

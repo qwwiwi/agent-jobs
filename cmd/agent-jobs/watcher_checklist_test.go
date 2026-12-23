@@ -14,7 +14,7 @@ func TestWatcherChecklistRunNowCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("AGENT_JOBS_HOME", t.TempDir())
-	writeAgentConfig(t, "test", map[string]any{"watcher": map[string]bool{"enabled": true}})
+	writeAgentConfig(t, "test", map[string]any{"watcher": map[string]any{"enabled": true, "parts": []string{"audit"}}})
 	args := []string{"run-now", "--agent", "test", "--part", "checklist"}
 
 	lastResult := func() string {

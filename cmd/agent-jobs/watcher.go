@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -80,7 +83,7 @@ func cmdFinding(args []string) error {
 	}
 	fs := flag.NewFlagSet("finding set", flag.ContinueOnError)
 	agent := agentFlag(fs)
-	note := fs.String("note", "", "triage note, required for dismissed")
+	note := fs.String("note", "", "triage note (a dismissal needs an existing or supplied note)")
 	ref := fs.String("ref", "", "reference for the finding")
 	pos, err := parse(fs, args[1:])
 	if err != nil {
@@ -98,7 +101,16 @@ func cmdFinding(args []string) error {
 		return err
 	}
 	defer m.Close()
-	f, err := m.SetFinding(id, pos[1], *note, *ref)
+	var noteUpdate, refUpdate *string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "note":
+			noteUpdate = note
+		case "ref":
+			refUpdate = ref
+		}
+	})
+	f, err := m.SetFinding(id, pos[1], noteUpdate, refUpdate)
 	if err != nil {
 		return err
 	}
@@ -106,23 +118,22 @@ func cmdFinding(args []string) error {
 	return nil
 }
 
+const watcherRunNowSyntax = "watcher run-now --agent A [--part dialogue|audit|checklist] [--dry-run]"
+
 func cmdWatcher(args []string) error {
-	if len(args) > 0 && args[0] == "run-now" {
-		return cmdWatcherChecklistRunNow(args[1:])
-	}
+	runNow := len(args) > 0 && args[0] == "run-now"
 	if _, inJob := jobs.InsideJob(); inJob {
-		if len(args) > 0 && args[0] == "run-now" {
+		if runNow {
 			return errors.New("watcher run-now is unavailable inside a job")
 		}
 		return errors.New("watcher import is unavailable inside a job")
 	}
 	const usage = "usage: watcher import --agent A --input FILE [--read-through RFC3339]"
-	const runUsage = "usage: watcher run-now --agent A --part dialogue [--dry-run]"
-	if len(args) > 0 && args[0] == "run-now" {
+	if runNow {
 		return cmdWatcherRunNow(args[1:])
 	}
 	if len(args) == 0 || args[0] != "import" {
-		return errors.New(usage + "\n" + runUsage)
+		return errors.New(usage + "\n       " + watcherRunNowSyntax)
 	}
 	fs := flag.NewFlagSet("watcher import", flag.ContinueOnError)
 	agent := agentFlag(fs)
@@ -157,6 +168,79 @@ func cmdWatcher(args []string) error {
 		return err
 	}
 	fmt.Printf("Imported %d findings.\n", count)
+	return nil
+}
+
+func cmdWatcherRunNow(args []string) error {
+	fs := flag.NewFlagSet("watcher run-now", flag.ContinueOnError)
+	agent := agentFlag(fs)
+	part := fs.String("part", "", "part to run (default: all enabled parts)")
+	dryRun := fs.Bool("dry-run", false, "preview findings without recording them")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: "+watcherRunNowSyntax)
+		fs.PrintDefaults()
+	}
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || *agent == "" {
+		return errors.New("usage: " + watcherRunNowSyntax)
+	}
+	switch *part {
+	case "", "dialogue", "audit", "checklist":
+	default:
+		return errors.New("usage: " + watcherRunNowSyntax)
+	}
+	openState := open
+	if *dryRun && *part == "audit" {
+		openState = openReadOnly
+	}
+	m, err := openState(*agent)
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	runs, runErr := m.RunWatcherNow(ctx, *part, *dryRun)
+	for _, run := range runs {
+		runErr = errors.Join(runErr, printWatcherRun(run, *dryRun))
+	}
+	return runErr
+}
+
+func printWatcherRun(run jobs.WatcherRun, dryRun bool) error {
+	switch run.Part {
+	case "dialogue":
+		if run.Dialogue == nil {
+			_, err := fmt.Println("No settled, unread dialogue.")
+			return err
+		}
+		return printJSON(run.Dialogue)
+	case "audit":
+		if dryRun {
+			return printJSON(run.Audit)
+		}
+		_, err := fmt.Println("Audit pass")
+		return err
+	case "checklist":
+		label := "Checklist pass"
+		if dryRun {
+			label = "Checklist dry run"
+		}
+		result := run.Checklist
+		if _, err := fmt.Printf("%s · %d live rows · %d opened · %d resolved\n", label,
+			result.Rows, len(result.Opened), result.Resolved); err != nil {
+			return err
+		}
+		for _, f := range result.Opened {
+			if _, err := fmt.Printf("  %s · %s · %s v%d · %s\n", f.Word,
+				shown(f.Repo), shown(f.ChecklistID), f.ChecklistVersion, f.RowID); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

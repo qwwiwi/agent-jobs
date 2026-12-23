@@ -127,3 +127,31 @@ func TestWatcherHookWithoutTmux(t *testing.T) {
 		t.Fatalf("prompt: %d stdout %q stderr %q", rc, out.String(), diag.String())
 	}
 }
+
+func TestWatcherRunNowContinuesAfterPartFailure(t *testing.T) {
+	t.Setenv("AGENT_JOBS_HOME", t.TempDir())
+	t.Setenv(jobs.JobEnvVar, "")
+	if err := os.Unsetenv(jobs.JobEnvVar); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentConfig(t, "test", map[string]any{"watcher": map[string]bool{"enabled": true}})
+	err := cmdWatcher([]string{"run-now", "--agent", "test"})
+	if err == nil || !strings.Contains(err.Error(), "dialogue") {
+		t.Fatalf("want reported dialogue configuration failure, got %v", err)
+	}
+	m, err := open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	got := captureStdout(t, func() error { return cmdStatus([]string{"--agent", "test"}) })
+	for _, part := range []string{"audit", "checklist"} {
+		p, err := m.Store.LastWatcherPass(part)
+		if err != nil || p == nil || p.FinishedAt == nil || p.ErrorClass != "" {
+			t.Errorf("%s did not record a completed pass: %+v %v", part, p, err)
+		}
+		if !strings.Contains(got, part+" last pass: ") || strings.Contains(got, part+" last pass: none") {
+			t.Errorf("status did not show the %s pass: %q", part, got)
+		}
+	}
+}

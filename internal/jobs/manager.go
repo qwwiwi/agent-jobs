@@ -84,8 +84,9 @@ type Manager struct {
 	mergeMu     sync.Mutex
 	mergeChecks map[string]mergeCheck // job ID -> its last merge-tree result (MergeNote)
 
-	watcherMu sync.Mutex
-	watcherWG sync.WaitGroup
+	watcherMu          sync.Mutex
+	watcherWG          sync.WaitGroup
+	watcherWakeRetryAt atomic.Int64 // Unix second before which a failed claim is not retried
 
 	hbMu sync.Mutex     // held while a heartbeat started by StartHeartbeat runs
 	hbWG sync.WaitGroup // that heartbeat's goroutine (WaitHeartbeat)

@@ -83,19 +83,33 @@ CREATE TABLE IF NOT EXISTS watcher_audit (
 );
 `
 
+const watcherWakeSchema = `CREATE TABLE IF NOT EXISTS watcher_wake_attempts (
+	day INTEGER PRIMARY KEY,
+	attempts INTEGER NOT NULL,
+	failures INTEGER NOT NULL,
+	next_at INTEGER NOT NULL
+)`
+
 // InitWatcher installs the opt-in schema. An agent that has never used the watcher keeps its old schema.
 func (s *Store) InitWatcher() error {
-	ready, err := s.HasWatcher()
-	if err != nil || ready {
-		return err
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(watcherSchema); err != nil {
+	if _, err := tx.Exec(watcherSchema + watcherDialogueCursorSchema + ";" + watcherWakeSchema); err != nil {
 		return err
+	}
+	// CREATE TABLE IF NOT EXISTS only installs the base schema. Migrate columns on existing tables too.
+	var hasExportAfter bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info('watcher_findings')
+		WHERE name='export_after')`).Scan(&hasExportAfter); err != nil {
+		return err
+	}
+	if !hasExportAfter {
+		if _, err := tx.Exec(`ALTER TABLE watcher_findings ADD COLUMN export_after INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -276,21 +290,27 @@ func (s *Store) ResolveFinding(source, key string, now time.Time) error {
 	return err
 }
 
-func (s *Store) SetFinding(id int64, status, note, ref string, now time.Time) (Finding, error) {
+func (s *Store) SetFinding(id int64, status string, note, ref *string, now time.Time) (Finding, error) {
 	switch status {
 	case "open", "taken", "kept", "dismissed":
 	default:
 		return Finding{}, errors.New("finding status must be open, taken, kept or dismissed")
 	}
-	if status == "dismissed" && strings.TrimSpace(note) == "" {
+	if status == "dismissed" && note != nil && strings.TrimSpace(*note) == "" {
 		return Finding{}, errors.New("dismissed findings require a note")
 	}
-	if utf8.RuneCountInString(note) > 300 {
+	if note != nil && utf8.RuneCountInString(*note) > 300 {
 		return Finding{}, errors.New("finding note must be at most 300 characters")
 	}
-	f, err := scanFinding(s.db.QueryRow(`UPDATE watcher_findings SET status=?, note=?, ref=?, updated_at=?
-		WHERE id=? AND status NOT IN ('resolved','baseline') RETURNING `+findingCols, status, note, ref, now.Unix(), id))
+	f, err := scanFinding(s.db.QueryRow(`UPDATE watcher_findings
+		SET status=:status, note=coalesce(:note,note), ref=coalesce(:ref,ref), updated_at=:now
+		WHERE id=:id AND status NOT IN ('resolved','baseline')
+		AND (:status <> 'dismissed' OR coalesce(:note,note) <> '') RETURNING `+findingCols,
+		sql.Named("status", status), sql.Named("note", note), sql.Named("ref", ref), sql.Named("now", now.Unix()), sql.Named("id", id)))
 	if errors.Is(err, sql.ErrNoRows) {
+		if status == "dismissed" && note == nil {
+			return Finding{}, fmt.Errorf("finding F%d is missing, cannot be set, or needs a dismissal note", id)
+		}
 		return Finding{}, fmt.Errorf("finding F%d is missing or cannot be set", id)
 	}
 	return f, err
@@ -363,10 +383,26 @@ func (s *Store) ImportWatcher(findings []Finding, read []WatcherReadEntry, now t
 
 // WatcherHookFindings returns the hook's visible set, including taken promises that became overdue.
 func (s *Store) WatcherHookFindings(now time.Time) ([]Finding, error) {
-	return s.queryFindings(`status='open' OR (status='taken' AND word IN ('promise','client-promise') AND due_at <= ?)
+	rows, err := s.db.Query(`SELECT id,word,status,due_at FROM watcher_findings
+		WHERE status='open' OR (status='taken' AND word IN ('promise','client-promise') AND due_at <= ?)
 		ORDER BY CASE WHEN word IN ('promise','client-promise') AND due_at <= ? THEN 0
 		WHEN source='audit' THEN 1 WHEN source='checklist' THEN 2 WHEN updated_at <= ? THEN 3 ELSE 4 END,id`,
 		now.Unix(), now.Unix(), now.Add(-24*time.Hour).Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var findings []Finding
+	for rows.Next() {
+		var f Finding
+		var due sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.Word, &f.Status, &due); err != nil {
+			return nil, err
+		}
+		f.DueAt = convTS(due)
+		findings = append(findings, f)
+	}
+	return findings, rows.Err()
 }
 
 const watcherWakeEligible = `((status='open' AND source IN ('audit','checklist')) OR
@@ -386,15 +422,28 @@ func (s *Store) WatcherWakeFindings(now time.Time, limit int) (fresh, riders []F
 	return fresh, riders, err
 }
 
-func (s *Store) CountWatcherWakes(category string, from, until time.Time) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM orchestrator_wakes
-		WHERE kind='delivery' AND category=? AND at>=? AND at<?`, category, from.Unix(), until.Unix()).Scan(&n)
-	return n, err
+// ClaimWatcherWake reserves a daily slot before typing. The first claim also counts receipts
+// from before the migration. Subsequent claims back off until a receipt clears the failure streak.
+func (s *Store) ClaimWatcherWake(category string, day, now time.Time, limit int) (bool, error) {
+	res, err := s.db.Exec(`INSERT INTO watcher_wake_attempts (day,attempts,failures,next_at)
+		SELECT :day, prior+1, 1, :now+60 FROM (
+			SELECT count(*) AS prior FROM orchestrator_wakes
+			WHERE kind='delivery' AND category=:category AND at>=:day AND at<:tomorrow
+		) WHERE prior<:limit
+		ON CONFLICT(day) DO UPDATE SET attempts=attempts+1, failures=failures+1,
+			next_at=:now+(60 << failures)
+		WHERE attempts<:limit AND next_at<=:now`,
+		sql.Named("day", day.Unix()), sql.Named("tomorrow", day.AddDate(0, 0, 1).Unix()),
+		sql.Named("now", now.Unix()), sql.Named("category", category), sql.Named("limit", limit))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // RecordWatcherWake commits the count and all acknowledgement marks together after tmux accepts the line.
-func (s *Store) RecordWatcherWake(w Wake, findings []Finding) error {
+func (s *Store) RecordWatcherWake(w Wake, day time.Time, findings []Finding) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -420,15 +469,20 @@ func (s *Store) RecordWatcherWake(w Wake, findings []Finding) error {
 			return err
 		}
 	}
+	if _, err := tx.Exec(`UPDATE watcher_wake_attempts SET failures=0, next_at=0 WHERE day=?`, day.Unix()); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-func (s *Store) UnexportedFindings(limit int) ([]Finding, error) {
-	return s.queryFindings(`exported_at IS NULL AND status <> 'baseline' ORDER BY export_tries,id LIMIT ?`, limit)
+func (s *Store) UnexportedFindings(now time.Time, limit int) ([]Finding, error) {
+	return s.queryFindings(`exported_at IS NULL AND status <> 'baseline' AND export_after <= ?
+		ORDER BY export_tries,id LIMIT ?`, now.Unix(), limit)
 }
 
-func (s *Store) StartFindingExport(id int64) error {
-	_, err := s.db.Exec(`UPDATE watcher_findings SET export_tries=export_tries+1 WHERE id=? AND exported_at IS NULL`, id)
+func (s *Store) StartFindingExport(id int64, next time.Time) error {
+	_, err := s.db.Exec(`UPDATE watcher_findings SET export_tries=export_tries+1, export_after=?
+		WHERE id=? AND exported_at IS NULL`, next.Unix(), id)
 	return err
 }
 

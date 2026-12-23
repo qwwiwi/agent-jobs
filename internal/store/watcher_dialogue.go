@@ -13,12 +13,6 @@ const watcherDialogueCursorSchema = `CREATE TABLE IF NOT EXISTS watcher_dialogue
 	read_from INTEGER NOT NULL
 )`
 
-// InitWatcherDialogueCursor also installs the cursor on databases with the S1 schema.
-func (s *Store) InitWatcherDialogueCursor() error {
-	_, err := s.db.Exec(watcherDialogueCursorSchema)
-	return err
-}
-
 func (s *Store) WatcherDialogueReadFrom() (time.Time, error) {
 	var unix int64
 	err := s.db.QueryRow(`SELECT read_from FROM watcher_dialogue_cursor WHERE id=1`).Scan(&unix)

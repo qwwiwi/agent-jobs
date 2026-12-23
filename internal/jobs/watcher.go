@@ -15,25 +15,27 @@ import (
 // only when the watcher is enabled or an operator explicitly imports findings.
 func (m *Manager) initWatcher() error {
 	for _, name := range []string{"jobs.db", "jobs.db-wal", "jobs.db-shm"} {
-		f, st, err := openWatcherFile(unix.AT_FDCWD, filepath.Join(m.StateDir, name))
+		path := filepath.Join(m.StateDir, name)
+		var st unix.Stat_t
+		// Closing even an unrelated descriptor for a SQLite file can drop this process's POSIX locks.
+		err := unix.Lstat(path, &st)
 		if errors.Is(err, os.ErrNotExist) && name != "jobs.db" {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("watcher: open %s: %w", name, err)
+			return fmt.Errorf("watcher: stat %s: %w", name, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || !watcherFileOwned(st.Uid) {
+			return fmt.Errorf("watcher: %s must be a regular file owned by the daemon user", name)
 		}
 		if st.Mode&0o777 != 0o600 {
-			err = f.Chmod(0o600)
-		}
-		_ = f.Close()
-		if err != nil {
-			return fmt.Errorf("watcher: protect %s: %w", name, err)
+			err := os.Chmod(path, 0o600)
+			if err != nil && !(name != "jobs.db" && errors.Is(err, os.ErrNotExist)) {
+				return fmt.Errorf("watcher: protect %s: %w", name, err)
+			}
 		}
 	}
-	if err := m.Store.InitWatcher(); err != nil {
-		return err
-	}
-	return m.Store.InitWatcherDialogueCursor()
+	return m.Store.InitWatcher()
 }
 
 func openWatcherFile(dirfd int, name string) (*os.File, unix.Stat_t, error) {
@@ -74,7 +76,7 @@ func (m *Manager) Findings(status, source string) ([]store.Finding, error) {
 	return m.Store.Findings(status, source)
 }
 
-func (m *Manager) SetFinding(id int64, status, note, ref string) (store.Finding, error) {
+func (m *Manager) SetFinding(id int64, status string, note, ref *string) (store.Finding, error) {
 	if _, inJob := InsideJob(); inJob {
 		return store.Finding{}, errors.New("finding set is unavailable inside a job")
 	}
@@ -88,7 +90,13 @@ func (m *Manager) SetFinding(id int64, status, note, ref string) (store.Finding,
 	if !has {
 		return store.Finding{}, fmt.Errorf("finding F%d is missing", id)
 	}
-	return m.Store.SetFinding(id, status, RedactPrintable(note, 0), RedactPrintable(ref, 0), m.Now())
+	if note != nil {
+		note = new(RedactPrintable(*note, 0))
+	}
+	if ref != nil {
+		ref = new(RedactPrintable(*ref, 0))
+	}
+	return m.Store.SetFinding(id, status, note, ref, m.Now())
 }
 
 type watcherPart struct {
@@ -100,6 +108,76 @@ var watcherParts = [...]watcherPart{
 	{watcherDialogue, (*Manager).watchDialogue},
 	{watcherAudit, (*Manager).watchAudit},
 	{watcherChecklist, (*Manager).watchChecklist},
+}
+
+// WatcherRun contains the output of one successful manual pass.
+type WatcherRun struct {
+	Part      string
+	Dialogue  *WatcherDialogueRun
+	Audit     []store.Finding
+	Checklist WatcherChecklistResult
+}
+
+// RunWatcherNow skips scheduling and runs the requested part or all configured parts in order.
+// The daemon and importer share this lock with both preview and live runs.
+func (m *Manager) RunWatcherNow(ctx context.Context, part string, dryRun bool) ([]WatcherRun, error) {
+	if _, inJob := InsideJob(); inJob {
+		return nil, errors.New("watcher run-now is unavailable inside a job")
+	}
+	cfg := m.Config()
+	if !cfg.Watcher.Enabled && (!dryRun || part == "" || part == watcherDialogue) {
+		return nil, errors.New("watcher is disabled")
+	}
+	parts := cfg.Watcher.Parts
+	if part != "" {
+		parts = []string{part}
+	}
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	unlock, err := m.watcherLock("watcher.lock")
+	if err != nil {
+		return nil, err
+	}
+	if unlock == nil {
+		return nil, errors.New("watcher is running a pass")
+	}
+	defer unlock()
+
+	var runs []WatcherRun
+	var errs []error
+	for _, name := range parts {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		run := WatcherRun{Part: name}
+		var err error
+		switch name {
+		case watcherDialogue:
+			if !dialogueConfigured(cfg) {
+				err = errors.New("enable the watcher dialogue part and configure its input before running it")
+				break
+			}
+			mode := dialogueManual
+			if dryRun {
+				mode = dialoguePreview
+			}
+			run.Dialogue, err = m.runDialoguePass(ctx, mode, m.watcherCall)
+		case watcherAudit:
+			run.Audit, err = m.runAudit(ctx, true, dryRun)
+		case watcherChecklist:
+			run.Checklist, err = m.runWatcherChecklistNow(ctx, dryRun)
+		default:
+			err = errors.New("unknown watcher part")
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		runs = append(runs, run)
+	}
+	return runs, errors.Join(errs...)
 }
 
 // StartWatcher schedules one background tick. The part lock is released before wake and export

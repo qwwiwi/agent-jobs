@@ -35,27 +35,12 @@ type WatcherChecklistResult struct {
 	Resolved int
 }
 
-// RunWatcherChecklist runs only the checklist part, regardless of the daily schedule.
-func (m *Manager) RunWatcherChecklist(ctx context.Context, dryRun bool) (WatcherChecklistResult, error) {
-	if _, inJob := InsideJob(); inJob {
-		return WatcherChecklistResult{}, errors.New("watcher run-now is unavailable inside a job")
-	}
+func (m *Manager) runWatcherChecklistNow(ctx context.Context, dryRun bool) (WatcherChecklistResult, error) {
 	now, cfg := m.Now(), m.Config().Watcher
 	if dryRun {
 		pass, err := m.scanWatcherChecklists(ctx, now, time.Duration(cfg.QuietDays)*24*time.Hour)
 		return pass.result(), err
 	}
-	if !cfg.Enabled {
-		return WatcherChecklistResult{}, errors.New("watcher run-now needs watcher.enabled")
-	}
-	unlock, err := m.watcherLock("watcher.lock")
-	if err != nil {
-		return WatcherChecklistResult{}, err
-	}
-	if unlock == nil {
-		return WatcherChecklistResult{}, errors.New("watcher is running a pass")
-	}
-	defer unlock()
 	return m.runChecklistPass(ctx, now, cfg, true)
 }
 

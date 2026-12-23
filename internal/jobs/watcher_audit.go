@@ -47,27 +47,6 @@ func (m *Manager) watchAudit(ctx context.Context) error {
 	return err
 }
 
-// RunWatcherAudit runs an operator-requested pass or previews its candidate findings without
-// changing the store or invoking fetch, configured commands, or delivery.
-func (m *Manager) RunWatcherAudit(ctx context.Context, dry bool) ([]store.Finding, error) {
-	if _, inside := InsideJob(); inside {
-		return nil, errors.New("watcher run-now is unavailable inside a job")
-	}
-	if !dry && !m.Config().Watcher.Enabled {
-		return nil, errors.New("watcher is disabled")
-	}
-	// Dry runs share the pass lock too, so their view cannot race a daemon audit.
-	unlock, err := m.watcherLock("watcher.lock")
-	if err != nil {
-		return nil, err
-	}
-	if unlock == nil {
-		return nil, errors.New("watcher is running a pass")
-	}
-	defer unlock()
-	return m.runAudit(ctx, true, dry)
-}
-
 func (m *Manager) runAudit(ctx context.Context, manual, dry bool) ([]store.Finding, error) {
 	cfg := m.Config()
 	now := m.Now()

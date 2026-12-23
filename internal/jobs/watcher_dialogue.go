@@ -91,34 +91,6 @@ func dialogueConfigured(cfg Config) bool {
 		(cfg.OrchestratorDir != "" || cfg.Watcher.JournalDir != "")
 }
 
-// RunWatcherDialogueNow runs the configured dialogue part under the same lock as the daemon
-// and importer. A preview uses one call from the rolling allowance and shows verified findings.
-func (m *Manager) RunWatcherDialogueNow(ctx context.Context, dryRun bool) (*WatcherDialogueRun, error) {
-	return m.runWatcherDialogueNow(ctx, dryRun, m.watcherCall)
-}
-
-func (m *Manager) runWatcherDialogueNow(ctx context.Context, dryRun bool, call dialogueCall) (*WatcherDialogueRun, error) {
-	if _, inJob := InsideJob(); inJob {
-		return nil, errors.New("watcher run-now is unavailable inside a job")
-	}
-	if !dialogueConfigured(m.Config()) {
-		return nil, errors.New("enable the watcher dialogue part and configure its input before running it")
-	}
-	unlock, err := m.watcherLock("watcher.lock")
-	if err != nil {
-		return nil, err
-	}
-	if unlock == nil {
-		return nil, errors.New("watcher is running a pass. Try again after it finishes")
-	}
-	defer unlock()
-	mode := dialogueManual
-	if dryRun {
-		mode = dialoguePreview
-	}
-	return m.runDialoguePass(ctx, mode, call)
-}
-
 // runDialoguePass must run with watcher.lock held. All mutable dialogue state is scoped to the batch.
 func (m *Manager) runDialoguePass(ctx context.Context, mode dialogueRunMode, call dialogueCall) (*WatcherDialogueRun, error) {
 	cfg, now := m.Config(), m.Now()

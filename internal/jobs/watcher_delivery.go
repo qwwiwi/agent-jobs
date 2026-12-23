@@ -114,10 +114,8 @@ func (m *Manager) deliverWatcherWake() error {
 	}
 	defer unlock()
 	now := m.Now()
-	day := localMidnight(now, m.loc())
-	n, err := m.Store.CountWatcherWakes(WakeWatcher, day, day.AddDate(0, 0, 1))
-	if err != nil || n >= watcherWakeDailyMax {
-		return err
+	if now.Unix() < m.watcherWakeRetryAt.Load() {
+		return nil
 	}
 	fresh, riders, err := m.Store.WatcherWakeFindings(now, watcherWakeMaxIDs)
 	if err != nil || len(fresh) == 0 {
@@ -149,8 +147,18 @@ func (m *Manager) deliverWatcherWake() error {
 	line := head + strings.Join(items, ", ") + foot
 	members := idStrings(ids)
 	ref := WakeWatcher + ":" + newToken()
+	day := localMidnight(now, m.loc())
+	claimed, err := m.Store.ClaimWatcherWake(WakeWatcher, day, now, watcherWakeDailyMax)
+	if err != nil {
+		// If a write fails, keep the finding pending and pause locally. Never type without a claim.
+		m.watcherWakeRetryAt.Store(now.Add(time.Minute).Unix())
+		return err
+	}
+	if !claimed {
+		return nil
+	}
 	return m.sendCounted(cfg.NotifyTmuxTarget, WakeWatcher, ref, members, line, func(w store.Wake) error {
-		return m.Store.RecordWatcherWake(w, batch[:len(ids)])
+		return m.Store.RecordWatcherWake(w, day, batch[:len(ids)])
 	})
 }
 
@@ -164,7 +172,7 @@ func (m *Manager) deliverWatcherExports(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	rows, err := m.Store.UnexportedFindings(watcherExportBatch)
+	rows, err := m.Store.UnexportedFindings(m.Now(), watcherExportBatch)
 	if err != nil {
 		return err
 	}
@@ -177,7 +185,9 @@ func (m *Manager) deliverWatcherExports(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := m.Store.StartFindingExport(f.ID); err != nil {
+		// Retry indefinitely, at most once per hour once the exponential back-off reaches it.
+		delay := min(time.Hour, checkAlertBackoff(min(f.ExportTries, 6)+1))
+		if err := m.Store.StartFindingExport(f.ID, m.Now().Add(delay)); err != nil {
 			return err
 		}
 		if err := runNotifyCommandContext(ctx, cfg.Command, string(body)); err != nil {

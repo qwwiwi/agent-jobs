@@ -313,9 +313,6 @@ func dialogueJournal(t *testing.T) (*Manager, *time.Time) {
 	m.Cfg.Watcher.JournalDir = privateDialogueJournal(t)
 	writeDialogueFixture(t, filepath.Join(m.Cfg.Watcher.JournalDir, now.Format(time.DateOnly)+".jsonl"),
 		fmt.Sprintf(`{"id":"sample-entry","ts":%q,"role":"owner","text":%q}`+"\n", now.Add(-2*time.Hour).Format(time.RFC3339), dialogueTestText))
-	if err := m.Store.InitWatcherDialogueCursor(); err != nil {
-		t.Fatal(err)
-	}
 	return m, &now
 }
 
@@ -537,8 +534,10 @@ func TestWatcherDialogueRunNowSharesDaemonLock(t *testing.T) {
 		t.Fatalf("watcher lock: %v", err)
 	}
 	defer unlock()
-	if _, err := m.runWatcherDialogueNow(t.Context(), true, successfulDialogueAnswer); err == nil {
-		t.Fatal("manual pass acquired a held daemon lock")
+	for _, part := range []string{"dialogue", "audit", "checklist", ""} {
+		if _, err := m.RunWatcherNow(t.Context(), part, true); err == nil || !strings.Contains(err.Error(), "running a pass") {
+			t.Errorf("manual %q pass did not respect held daemon lock: %v", part, err)
+		}
 	}
 	if pass, err := m.Store.LastWatcherPass("dialogue"); err != nil || pass != nil {
 		t.Fatalf("contended pass=%+v err=%v", pass, err)

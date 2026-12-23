@@ -28,7 +28,7 @@ func TestFindingKeyWrittenOnce(t *testing.T) {
 		t.Fatalf("first insert: %d %v", id, err)
 	}
 	for _, status := range []string{"open", "taken", "kept", "dismissed"} {
-		if _, err := s.SetFinding(id, status, "evidence", "", now); err != nil {
+		if _, err := s.SetFinding(id, status, new("evidence"), nil, now); err != nil {
 			t.Fatal(err)
 		}
 		if repeat, err := s.PutFinding(f, now); err != nil || repeat != 0 {
@@ -56,7 +56,7 @@ func TestFindingSetRefusesResolvedAndBaseline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.SetFinding(id, "open", "", "", now); err == nil {
+		if _, err := s.SetFinding(id, "open", nil, nil, now); err == nil {
 			t.Fatalf("changed %s", status)
 		}
 	}
@@ -69,7 +69,7 @@ func TestFindingSetDismissNeedsNote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SetFinding(id, "dismissed", " \n ", "", now); err == nil {
+	if _, err := s.SetFinding(id, "dismissed", new(" \n "), nil, now); err == nil {
 		t.Fatal("dismissed with a blank note")
 	}
 }
@@ -109,7 +109,7 @@ func TestWatcherWakeReceiptLeavesReopenedFindingPending(t *testing.T) {
 	if _, err := s.PutFinding(f, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordWatcherWake(Wake{At: now, Category: "watcher", Ref: "first"}, fresh); err != nil {
+	if err := s.RecordWatcherWake(Wake{At: now, Category: "watcher", Ref: "first"}, now, fresh); err != nil {
 		t.Fatal(err)
 	}
 	fresh, _, err = s.WatcherWakeFindings(now, 8)
@@ -131,5 +131,54 @@ func TestFindingLegacyImportMatchesLaterSpannedQuote(t *testing.T) {
 	withSpan.QuoteEnd = 44
 	if id, err := s.PutFinding(withSpan, now); err != nil || id != 0 {
 		t.Fatalf("previously dismissed quote returned: %d %v", id, err)
+	}
+}
+
+func TestFindingSetPreservesOmittedFields(t *testing.T) {
+	s := watcherStore(t)
+	now := time.Now()
+	id, err := s.PutFinding(Finding{Source: "audit", Word: "lost", Key: "finding"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetFinding(id, "dismissed", new("already reviewed"), new("item 7"), now); err != nil {
+		t.Fatal(err)
+	}
+	f, err := s.SetFinding(id, "open", nil, nil, now)
+	if err != nil || f.Note != "already reviewed" || f.Ref != "item 7" {
+		t.Fatalf("triage details after reopening: %q, %q, %v", f.Note, f.Ref, err)
+	}
+	f, err = s.SetFinding(id, "taken", nil, new(""), now)
+	if err != nil || f.Note != "already reviewed" || f.Ref != "" {
+		t.Fatalf("explicit reference clear: %q, %q, %v", f.Note, f.Ref, err)
+	}
+}
+
+func TestInitWatcherMigratesExistingSchema(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(watcherSchema); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	id, err := s.PutFinding(Finding{Source: "audit", Word: "lost", Key: "existing", ExportTries: 3}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.InitWatcher(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var tries int
+	var after int64
+	if err := s.db.QueryRow("SELECT export_tries, export_after FROM watcher_findings WHERE id=?", id).Scan(&tries, &after); err != nil || tries != 3 || after != 0 {
+		t.Fatalf("migration changed existing export state: %d %d %v", tries, after, err)
+	}
+	if _, err := s.WatcherDialogueReadFrom(); err != nil {
+		t.Fatalf("first init did not install the dialogue cursor: %v", err)
 	}
 }

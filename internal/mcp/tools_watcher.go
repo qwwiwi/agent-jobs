@@ -13,10 +13,10 @@ type FindingListInput struct {
 }
 
 type FindingSetInput struct {
-	ID     int64  `json:"id" jsonschema:"Numeric finding id (12 for F12)"`
-	Status string `json:"status" jsonschema:"open, taken, kept or dismissed"`
-	Note   string `json:"note,omitempty" jsonschema:"Triage note of at most 300 characters; required for dismissed"`
-	Ref    string `json:"ref,omitempty" jsonschema:"Reference to the place the finding was taken into"`
+	ID     int64   `json:"id" jsonschema:"Numeric finding id (12 for F12)"`
+	Status string  `json:"status" jsonschema:"open, taken, kept or dismissed"`
+	Note   *string `json:"note,omitempty" jsonschema:"Triage note of at most 300 characters; omit to keep the current note"`
+	Ref    *string `json:"ref,omitempty" jsonschema:"Reference to the place the finding was taken into; omit to keep the current reference"`
 }
 
 type FindingListOutput struct {

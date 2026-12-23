@@ -301,7 +301,7 @@ func TestWatcherAuditEarlierAttemptIsUnknown(t *testing.T) {
 			// Unknown preserves the already-open finding but cannot create or reopen it.
 			f.want(t, "open", "lost", "earlier")
 			before := f.findings(t, "open")[0]
-			if _, err := f.m.Store.SetFinding(before.ID, "dismissed", "Reviewed", "", f.m.Now()); err != nil {
+			if _, err := f.m.Store.SetFinding(before.ID, "dismissed", new("Reviewed"), nil, f.m.Now()); err != nil {
 				t.Fatal(err)
 			}
 			f.job(t, "earliest", "fix", "accepted", 120*time.Hour, func(j *store.Job) {
@@ -400,7 +400,7 @@ func TestWatcherAuditDismissedKeyNeverReturns(t *testing.T) {
 	f.job(t, "result-one", "fix", "accepted", 72*time.Hour)
 	f.run(t)
 	got := f.want(t, "open", "lost", "result-one")
-	if _, err := f.m.Store.SetFinding(got.ID, "dismissed", "Checked", "", f.m.Now()); err != nil {
+	if _, err := f.m.Store.SetFinding(got.ID, "dismissed", new("Checked"), nil, f.m.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f.next(24 * time.Hour)
@@ -690,9 +690,13 @@ func TestWatcherAuditDryRunPrintsBaselineCandidatesWithoutFetch(t *testing.T) {
 	shim := auditGitShim(t, "case \" $* \" in *' fetch '*) printf '%s\\n' called > \"$AUDIT_MARKER\"; exit 1;; esac")
 	marker := filepath.Join(filepath.Dir(shim), "fetch-called")
 	t.Setenv("AUDIT_MARKER", marker)
-	got, err := f.m.RunWatcherAudit(context.Background(), true)
-	if err != nil || len(got) != 1 || got[0].Word != "lost" || got[0].Key == "" || got[0].JobID != "result-one" {
-		t.Fatalf("want one candidate with its key, got %+v, %v", got, err)
+	runs, err := f.m.RunWatcherNow(context.Background(), "audit", true)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("audit preview: %+v, %v", runs, err)
+	}
+	got := runs[0].Audit
+	if len(got) != 1 || got[0].Word != "lost" || got[0].Key == "" || got[0].JobID != "result-one" {
+		t.Fatalf("want one candidate with its key, got %+v", got)
 	}
 	p, err := f.m.Store.LastWatcherPass("audit")
 	if err != nil || p != nil {

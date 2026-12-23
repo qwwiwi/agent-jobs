@@ -245,10 +245,10 @@ func TestWatcherChecklistResolvedByNewApproval(t *testing.T) {
 	m, repo := watcherChecklistFixture(t, watcherRows(2), 72*time.Hour)
 	runChecklistWatcher(t, m)
 	first := checklistWatcherFindings(t, m, "open", "uncovered R01 v1", "uncovered R02 v1")
-	if _, err := m.Store.SetFinding(first[0].ID, "taken", "", "", m.Now()); err != nil {
+	if _, err := m.Store.SetFinding(first[0].ID, "taken", nil, nil, m.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Store.SetFinding(first[1].ID, "dismissed", "synthetic judgement", "", m.Now()); err != nil {
+	if _, err := m.Store.SetFinding(first[1].ID, "dismissed", new("synthetic judgement"), nil, m.Now()); err != nil {
 		t.Fatal(err)
 	}
 	watcherChecklistNextDay(m)
