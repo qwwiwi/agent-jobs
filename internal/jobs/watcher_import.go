@@ -9,8 +9,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/qwwiwi/agent-jobs/internal/store"
 	"golang.org/x/sys/unix"
@@ -119,7 +117,7 @@ func watcherImportReadMarks(dir string, through time.Time) ([]store.WatcherReadE
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
-	if st.Mode&0o022 != 0 || int(st.Uid) != os.Geteuid() {
+	if st.Mode&0o022 != 0 || !watcherFileOwned(st.Uid) {
 		return nil, errors.New("watcher journal directory must be owned by the daemon user and writable only by that user")
 	}
 	names, err := d.Readdirnames(-1)
@@ -155,17 +153,8 @@ func appendWatcherReadMarks(marks []store.WatcherReadEntry, r io.Reader, through
 				_, readErr = reader.ReadSlice('\n')
 			}
 		} else if len(line) <= watcherMaxLine {
-			var entry struct {
-				ID   string    `json:"id"`
-				At   time.Time `json:"ts"`
-				Role string    `json:"role"`
-				Text *string   `json:"text"`
-			}
-			if json.Unmarshal(line, &entry) == nil && !entry.At.IsZero() && !entry.At.After(through) &&
-				entry.ID != "" && utf8.RuneCountInString(entry.ID) <= 80 && !strings.ContainsFunc(entry.ID, func(r rune) bool {
-				return !unicode.IsPrint(r)
-			}) && (entry.Role == "owner" || entry.Role == "agent" || entry.Role == "other") &&
-				entry.Text != nil && len(*entry.Text) <= 256<<10 {
+			entry := parseDialogueJournal(line)
+			if entry.ID != "" && !entry.At.After(through) {
 				marks = append(marks, store.WatcherReadEntry{Key: entry.ID, Day: entry.At.UTC().Format(time.DateOnly)})
 			}
 		}
