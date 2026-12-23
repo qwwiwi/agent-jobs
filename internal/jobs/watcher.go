@@ -30,7 +30,10 @@ func (m *Manager) initWatcher() error {
 			return fmt.Errorf("watcher: protect %s: %w", name, err)
 		}
 	}
-	return m.Store.InitWatcher()
+	if err := m.Store.InitWatcher(); err != nil {
+		return err
+	}
+	return m.Store.InitWatcherDialogueCursor()
 }
 
 func openWatcherFile(dirfd int, name string) (*os.File, unix.Stat_t, error) {
@@ -39,7 +42,7 @@ func openWatcherFile(dirfd int, name string) (*os.File, unix.Stat_t, error) {
 	if err != nil {
 		return nil, st, err
 	}
-	if err = unix.Fstat(fd, &st); err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid()) {
+	if err = unix.Fstat(fd, &st); err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || !watcherFileOwned(st.Uid)) {
 		err = errors.New("expected a regular file owned by the daemon user")
 	}
 	if err != nil {
@@ -48,6 +51,8 @@ func openWatcherFile(dirfd int, name string) (*os.File, unix.Stat_t, error) {
 	}
 	return os.NewFile(uintptr(fd), name), st, nil
 }
+
+func watcherFileOwned(uid uint32) bool { return int(uid) == os.Geteuid() }
 
 func (m *Manager) Findings(status, source string) ([]store.Finding, error) {
 	if status == "" {
@@ -170,6 +175,7 @@ type WatcherStatus struct {
 	Enabled              bool                          `json:"enabled"`
 	Parts                []string                      `json:"parts"`
 	LastPass             map[string]*store.WatcherPass `json:"last_pass"`
+	DialogueInput        *dialogueInputStats           `json:"dialogue_input,omitempty"`
 	Dialogue             string                        `json:"dialogue"`
 	UnreadBytes          *int64                        `json:"unread_bytes"`
 	Stalled              bool                          `json:"stalled"`

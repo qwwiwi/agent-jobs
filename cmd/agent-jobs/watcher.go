@@ -108,11 +108,18 @@ func cmdFinding(args []string) error {
 
 func cmdWatcher(args []string) error {
 	if _, inJob := jobs.InsideJob(); inJob {
+		if len(args) > 0 && args[0] == "run-now" {
+			return errors.New("watcher run-now is unavailable inside a job")
+		}
 		return errors.New("watcher import is unavailable inside a job")
 	}
 	const usage = "usage: watcher import --agent A --input FILE [--read-through RFC3339]"
+	const runUsage = "usage: watcher run-now --agent A --part dialogue [--dry-run]"
+	if len(args) > 0 && args[0] == "run-now" {
+		return cmdWatcherRunNow(args[1:])
+	}
 	if len(args) == 0 || args[0] != "import" {
-		return errors.New(usage)
+		return errors.New(usage + "\n" + runUsage)
 	}
 	fs := flag.NewFlagSet("watcher import", flag.ContinueOnError)
 	agent := agentFlag(fs)
@@ -163,6 +170,10 @@ func printWatcher(m *jobs.Manager) error {
 		fmt.Println("  unread bytes: unknown")
 	} else {
 		fmt.Printf("  unread bytes: %d\n", *st.UnreadBytes)
+	}
+	if st.DialogueInput != nil {
+		fmt.Printf("  dialogue malformed lines: %d\n", st.DialogueInput.Malformed)
+		fmt.Printf("  dialogue skipped files: %d\n", st.DialogueInput.Skipped)
 	}
 	if len(st.RepositoriesNotFresh) == 0 {
 		fmt.Println("  repositories not fresh: none reported")
