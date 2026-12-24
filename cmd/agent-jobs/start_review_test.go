@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,7 +43,7 @@ func TestStartCLIReviewFlags(t *testing.T) {
 	if err := os.MkdirAll(m.JobDir(reviewID), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	report := "## Summary\nVerdict: BLOCK\n\n## Findings / Changes\n\n### Blocking\n- `a.go:1` — F1: broken\n\n### Non-blocking\nnone\n"
+	report := "## Summary\nVerdict: BLOCK\n\n## Findings / Changes\n\n### Blocking\n- `a.go:1` — F1: broken\n\nThe importer also drops rows.\n\n### Non-blocking\nnone\n"
 	if err := os.WriteFile(filepath.Join(m.JobDir(reviewID), "report.md"), []byte(report), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,21 @@ func TestStartCLIReviewFlags(t *testing.T) {
 		}
 		return m.Store.Get(strings.TrimSpace(r.stdout))
 	}
-	on, err := fix("--review", reviewID)
+	// Text of the review with no finding ID is warned about on stderr.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStderr := os.Stderr
+	os.Stderr = pw
+	on, fixErr := fix("--review", reviewID)
+	os.Stderr = oldStderr
+	_ = pw.Close()
+	stderr, err := io.ReadAll(pr)
+	if err != nil || !strings.Contains(string(stderr), "The importer also drops rows.") {
+		t.Fatalf("no warning about the unlabelled text: %q %v", stderr, err)
+	}
+	err = fixErr
 	if err != nil || on.Review != reviewID || !on.ControlReview || len(on.ReviewBlocking) != 1 || on.ReviewBlocking[0].ID != "F1" {
 		t.Fatalf("--review: %+v %v", on, err)
 	}

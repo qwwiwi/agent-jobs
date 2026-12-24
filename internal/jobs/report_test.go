@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 )
 
 const sampleReport = "## Summary\nok\n\n## Findings / Changes\n- a.go:1\n\n## Evidence\n```\n## not a heading\n```\n\n" +

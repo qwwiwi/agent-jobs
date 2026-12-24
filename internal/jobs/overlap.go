@@ -143,7 +143,7 @@ func (m *Manager) jobDependencies(j *store.Job, resolve bool) (wait, cancel stri
 		}
 		switch parent.Status {
 		case store.StatusQueued, store.StatusRunning, store.StatusStopped:
-			waiting = append(waiting, "parent "+parent.ID+" ("+parent.Status+")")
+			waiting = append(waiting, "parent "+parent.ID+" ("+parent.Status+m.heldNote(parent)+")")
 		case store.StatusSucceeded:
 			if resolve && j.ParentBase == "" {
 				base, err := m.parentResult(parent)
@@ -165,7 +165,7 @@ func (m *Manager) jobDependencies(j *store.Job, resolve bool) (wait, cancel stri
 			return "", "", err
 		}
 		if dep.Status == store.StatusQueued || dep.Status == store.StatusRunning || dep.Status == store.StatusStopped {
-			waiting = append(waiting, id+" ("+dep.Status+")")
+			waiting = append(waiting, id+" ("+dep.Status+m.heldNote(dep)+")")
 		}
 	}
 	// A blocker resumed after its serialized successor started waits for that successor.
@@ -191,5 +191,12 @@ func (m *Manager) JobWaiting(ctx context.Context, j *store.Job) string {
 	if cancel != "" {
 		return cancel
 	}
-	return strings.Trim(strings.Join([]string{wait, m.MilestoneWaiting(ctx, j)}, "; "), "; ")
+	parts := []string{wait, m.MilestoneWaiting(ctx, j), StartGateWaiting(j), m.autoStartHolds(j)}
+	if j.Status == store.StatusQueued && j.Attempt > 0 && j.ScopePending {
+		// A requeued job starts once the scope of its last attempt is stopped (launchQueued). Read from the
+		// row alone: a status request never changes it.
+		parts = append(parts, holdText(holdScope, j))
+	}
+	parts = slices.DeleteFunc(parts, func(s string) bool { return s == "" })
+	return strings.Join(parts, "; ")
 }

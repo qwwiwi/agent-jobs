@@ -1,7 +1,9 @@
 """Per-task token, time and main-session overhead for real subagent runs and agent-jobs jobs.
 
 Reads Claude Code transcripts (usage fields and tool-call metadata only, no content is printed) and,
-optionally, an agent-jobs state dir. Prints one JSON object: {"subagents": [...], "jobs": [...]}.
+optionally, an agent-jobs state dir. Prints one JSON object: {"subagents": [...], "jobs": [...],
+"unpriced_models": {model: calls}}. A model without a price is named there and on stderr, and the usd of
+a subagent task that used it is null.
 
 Usage: realworld.py --projects DIR [--project-filter SUBSTR] [--since YYYY-MM-DD] [--jobs-state DIR --jobs-meta FILE]
 """
@@ -9,8 +11,10 @@ import argparse
 import glob
 import json
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Optional
 
 # $/MTok: input, cache write 5m, cache write 1h (2x input), cache read, output. List prices of 2026-12-21.
 # Haiku 5.5 is the tier for prompts up to 100,000 tokens: longer prompts cost more than this counts.
@@ -21,14 +25,37 @@ PRICES = {
     "claude-fable-5": (10, 12.5, 20, 1.0, 50), "claude-sonnet-5-5": (2, 2.5, 4, 0.10, 10),
     "claude-sonnet-5": (2, 2.5, 4, 0.20, 10), "claude-opus-4-8": (5, 6.25, 10, 0.5, 25),
     "claude-opus-4-7": (5, 6.25, 10, 0.5, 25), "claude-haiku-5-5": (0.1, 0.125, 0.2, 0.01, 0.5),
+    "claude-opus-5": (5, 6.25, 10, 0.5, 25), "claude-opus-4-6": (5, 6.25, 10, 0.5, 25),
+    "claude-opus-4-5": (5, 6.25, 10, 0.5, 25), "claude-opus-4-1": (15, 18.75, 30, 1.5, 75),
+    "claude-opus-4-0": (15, 18.75, 30, 1.5, 75), "claude-opus-4": (15, 18.75, 30, 1.5, 75),
+    "claude-sonnet-4-6": (3, 3.75, 6, 0.3, 15), "claude-sonnet-4-5": (3, 3.75, 6, 0.3, 15),
+    "claude-sonnet-4-0": (3, 3.75, 6, 0.3, 15), "claude-sonnet-4": (3, 3.75, 6, 0.3, 15),
+    "claude-haiku-4-5": (1, 1.25, 2, 0.1, 5),
 }
+# The CLI aliases name the current model of each family (as listPrices in internal/jobs/pricing.go).
+ALIASES = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6",
+           "haiku": "claude-haiku-5-5"}
 FIELDS = ("input", "cache_creation", "cache_read", "output")
+# Calls with tokens of a model without a price, by the model's name as the transcript has it.
+UNPRICED: dict = {}
 
 
-def usage_cost(model: str, u: dict) -> float:
-    p = PRICES.get(model)
+def price_key(model: str) -> str:
+    """A model name or alias as PRICES names it, normalised as the daemon does (normalizeModel):
+    lower case, without a context suffix ("[1m]") or a snapshot date."""
+    name = re.sub(r"-\d{8}$", "", (model or "").strip().lower().split("[", 1)[0]).removeprefix("claude-")
+    return ALIASES.get(name, "claude-" + name)
+
+
+def usage_cost(model: str, u: dict) -> Optional[float]:
+    """USD of one call's usage; None when it used tokens of a model without a price."""
+    p = PRICES.get(price_key(model))
     if not p:
-        return 0.0
+        split = u.get("cache_creation") or {}
+        used = (u.get("input_tokens"), u.get("output_tokens"), u.get("cache_read_input_tokens"),
+                u.get("cache_creation_input_tokens"), split.get("ephemeral_1h_input_tokens"),
+                split.get("ephemeral_5m_input_tokens"))
+        return None if any(used) else 0.0
     cc = u.get("cache_creation_input_tokens") or 0
     split = u.get("cache_creation") or {}
     w1h = split.get("ephemeral_1h_input_tokens")
@@ -44,12 +71,21 @@ def add(acc: dict, model: str, u: dict) -> None:
     acc["cache_creation"] += u.get("cache_creation_input_tokens") or 0
     acc["cache_read"] += u.get("cache_read_input_tokens") or 0
     acc["output"] += u.get("output_tokens") or 0
-    acc["usd"] += usage_cost(model, u)
+    usd = usage_cost(model, u)
+    if usd is None:
+        if model not in UNPRICED:
+            print(f"warning: no price for model {model!r}: its calls are not in usd", file=sys.stderr)
+        UNPRICED[model] = UNPRICED.get(model, 0) + 1
+        acc["unpriced_calls"] += 1
+    else:
+        acc["usd"] += usd
     acc["calls"] += 1
 
 
 def new_acc() -> dict:
-    return {"input": 0, "cache_creation": 0, "cache_read": 0, "output": 0, "usd": 0.0, "calls": 0}
+    """usd sums the priced calls only: with unpriced_calls > 0 it is not the whole cost."""
+    return {"input": 0, "cache_creation": 0, "cache_read": 0, "output": 0, "usd": 0.0, "calls": 0,
+            "unpriced_calls": 0}
 
 
 def merge(seen: dict, key, model: str, u: dict) -> None:
@@ -210,6 +246,8 @@ def main() -> None:
                          "agent_type": meta.get("agentType", "?"), "kind": hint, "nested": t["children"],
                          "wall_sec": (f(s["last"]) - f(s["first"])).total_seconds(), **t["acc"],
                          "main_overhead": overhead(main, tid)})
+        if t["acc"]["unpriced_calls"]:
+            out_subs[-1]["usd"] = None  # the cost is unknown, not the sum of the priced calls
     out_jobs = []
     if a.jobs_state and a.jobs_meta:
         meta = {j["id"]: j for j in json.loads(Path(a.jobs_meta).read_text())}
@@ -254,8 +292,8 @@ def main() -> None:
                     ov["n_result"] += 1
                 for k in ("brief_tokens", "result_tokens", "overhead_tokens_cache_read", "overhead_tokens_write"):
                     ov[k] += o[k]
-        out_jobs.append({"main_overhead_total": {k: v for k, v in ov.items() if k not in ("usd", "calls", "input", "output", "cache_read", "cache_creation")}})
-    print(json.dumps({"subagents": out_subs, "jobs": out_jobs}))
+        out_jobs.append({"main_overhead_total": {k: v for k, v in ov.items() if k not in ("usd", "calls", "unpriced_calls", "input", "output", "cache_read", "cache_creation")}})
+    print(json.dumps({"subagents": out_subs, "jobs": out_jobs, "unpriced_models": UNPRICED}))
 
 
 if __name__ == "__main__":

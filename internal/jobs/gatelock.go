@@ -74,6 +74,37 @@ type gateLockReq struct {
 	// (v0.8.2, G01-G03). "" = only an exclusive flock on path, the lock of the pre-0.8.2 binaries.
 	repo  string
 	slots int
+	// steps, when set, replace the gate's locks (gateLockSteps): the prepare step takes its own box slots
+	// with the same queue, bound and holder line (prepareLockSteps). what names the lock in notes and
+	// errors ("" = gate).
+	steps []gateLockStep
+	what  string
+}
+
+// label is what the lock of r is called in notes and errors.
+func (r gateLockReq) label() string {
+	if r.what != "" {
+		return r.what
+	}
+	return "gate"
+}
+
+// Prepare lock files next to the box lock (issue #256): the box slots of the prepare steps, with one FIFO
+// queue for all of them.
+const (
+	prepareSlotLockPrefix = "agent-jobs-prepare-slot-"
+	prepareSlotQueueName  = "agent-jobs-prepare-slots.queue"
+)
+
+// prepareLockSteps is the one lock a prepare step takes: one of slots box slots in dir, exclusive, so at
+// most that many prepare steps (of any agent and repository) run on the box at once.
+func prepareLockSteps(dir string, slots int) []gateLockStep {
+	paths := make([]string, max(slots, 1))
+	for i := range paths {
+		paths[i] = filepath.Join(dir, prepareSlotLockPrefix+strconv.Itoa(i)+".lock")
+	}
+	return []gateLockStep{{name: fmt.Sprintf("%s* (%d box slots)", filepath.Join(dir, prepareSlotLockPrefix), len(paths)), paths: paths,
+		queue: filepath.Join(dir, prepareSlotQueueName), how: syscall.LOCK_EX, holder: true}}
 }
 
 // Gate lock files next to the box lock (v0.8.2): one lock per repository, keyed by its git common dir,
@@ -105,6 +136,9 @@ type gateLockStep struct {
 //     of an old binary (which takes it exclusively) nor it beside them, while a box upgrades. A new gate
 //     waits while an old binary waits in that lock's queue, so a stream of new gates cannot starve it.
 func gateLockSteps(r gateLockReq) []gateLockStep {
+	if r.steps != nil {
+		return r.steps
+	}
 	legacy := gateLockStep{name: r.path, paths: []string{r.path}, queue: r.path + gateQueueSuffix, how: syscall.LOCK_EX, holder: true}
 	if r.repo == "" {
 		return []gateLockStep{legacy}
@@ -201,7 +235,7 @@ type gateAcquisition struct {
 
 // begin records that the acquisition waits (once; later steps only note what they wait for).
 func (a *gateAcquisition) begin(step gateLockStep, holder string) {
-	fmt.Fprintf(a.r.notes, "gate: waiting up to %s for the gate lock %s, untrusted holder line: %s\n", a.r.wait, step.name, holder)
+	fmt.Fprintf(a.r.notes, "%s: waiting up to %s for the %s lock %s, untrusted holder line: %s\n", a.r.label(), a.r.wait, a.r.label(), step.name, holder)
 	if a.waiting {
 		return
 	}
@@ -278,8 +312,8 @@ func (a *gateAcquisition) take(ctx context.Context, step gateLockStep) (*gateHel
 		if time.Now().After(a.deadline) {
 			holder := gateHolders(files)
 			closeAll(nil)
-			return nil, fmt.Errorf("the gate lock %s is still held after %s (untrusted holder line: %s): another gate runs on this box",
-				step.name, a.r.wait, holder)
+			return nil, fmt.Errorf("the %s lock %s is still held after %s (untrusted holder line: %s): another %s runs on this box",
+				a.r.label(), step.name, a.r.wait, holder, a.r.label())
 		}
 		select {
 		case <-ctx.Done():
@@ -344,7 +378,7 @@ func acquireGateLock(ctx context.Context, r gateLockReq) (*gateLease, error) {
 	}
 	if a.waiting {
 		lease.waited = time.Since(start)
-		fmt.Fprintf(r.notes, "gate: waited %s for the gate lock\n", lease.waited.Round(time.Millisecond))
+		fmt.Fprintf(r.notes, "%s: waited %s for the %s lock\n", r.label(), lease.waited.Round(time.Millisecond), r.label())
 	}
 	lease.writeHolder(gateHolderLine(r.job, r.detail))
 	return lease, nil

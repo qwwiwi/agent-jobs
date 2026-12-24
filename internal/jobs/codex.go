@@ -529,6 +529,10 @@ func checkCodexMCP(bin, dir string, env []string) error {
 	case ctx.Err() != nil:
 		return fail(fmt.Sprintf("timed out after %s", codexMCPTimeout))
 	case err != nil:
+		if _, lerr := exec.LookPath(bin); errors.Is(lerr, exec.ErrNotFound) || errors.Is(lerr, fs.ErrNotExist) {
+			// No binary to ask (codex updating itself): a lost launch, retried, not a refusal.
+			return fmt.Errorf("codex binary %s is missing at launch: %w", bin, errRunnerMissing)
+		}
 		return fail(fmt.Sprintf("failed: %v: %s", err, Printable(stderr.String(), 200)))
 	}
 	dec := json.NewDecoder(bytes.NewReader(out))
@@ -1149,6 +1153,8 @@ func codexStreamFailure(res StreamResult) string {
 		return res.CodexStop // the wrapper stopped it: over its token cap, or a resume in another thread
 	case res.Err != "":
 		return "codex stream not read to its end: " + RedactPrintable(res.Err, 200)
+	case spellsNote(res.CodexSandboxError):
+		return "codex sandbox failed to start (its error text spells a note of agent-jobs and is left out, see stream.jsonl); " + codexSandboxHint
 	case res.CodexSandboxError != "":
 		return fmt.Sprintf("codex sandbox failed to start (%q); %s", res.CodexSandboxError, codexSandboxHint)
 	case !res.Found:

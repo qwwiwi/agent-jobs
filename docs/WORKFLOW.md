@@ -2,7 +2,7 @@
 
 > Русская версия: [WORKFLOW.ru.md](WORKFLOW.ru.md)
 
-This page is about how an agent works with agent-jobs day to day. The [README](../README.md) explains what jobs are and how they run; [`prompts/orchestrator.md`](../prompts/orchestrator.md) lists the main session's duties, quoted from the [reference design](REFERENCE.md). Below, «shipped» means on `main` now; anything marked **planned** names its item in [PLAN.md](PLAN.md).
+This page is about how an agent works with agent-jobs day to day. The [README](../README.md) explains what jobs are and how they run; [`assets/prompts/orchestrator.md`](../assets/prompts/orchestrator.md) lists the main session's duties, quoted from the [reference design](REFERENCE.md). Below, «shipped» means on `main` now; anything marked **planned** names its item in [PLAN.md](PLAN.md).
 
 ## The rule
 

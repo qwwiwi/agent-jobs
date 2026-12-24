@@ -548,8 +548,9 @@ func RetireRefusal(command, agent string) string {
 		}
 		switch {
 		case agent == "":
-			return refuse("this hook is registered without --agent, so it cannot tell whose session this is (register " +
-				"it as agent-jobs hook merge-gate --agent A).")
+			return refuse("this hook is registered without --agent, so it cannot tell whose session this is (with the " +
+				"plugin, set AGENT_JOBS_AGENT in the env block of the Claude Code settings and restart the session; a " +
+				"hand-registered hook is agent-jobs hook merge-gate --agent A).")
 		case args.Agent != agent:
 			return refuse("with --owner-word, --agent must be given and name this session's own agent (" +
 				Printable(agent, 80) + "), not " + Printable(fmt.Sprintf("%q", args.Agent), 80) + ".")

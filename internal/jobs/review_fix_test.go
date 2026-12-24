@@ -153,6 +153,39 @@ func TestFixFromReviewPromptHasEveryFinding(t *testing.T) {
 	}
 }
 
+// Text after the last Blocking item that has no ID reaches the fix job apart from the findings, under
+// its own heading, through the store; a review without such text adds no heading.
+func TestFixFromReviewPromptShowsTextWithoutID(t *testing.T) {
+	m, repo := newManager(t), newRepo(t)
+	const heading = "### Text of the review that has no ID"
+	const extra = "High severity: the lock is never released."
+	prompt := func(tail string) string {
+		t.Helper()
+		review := finishedReview(t, m, repo, "## Summary\nVerdict: BLOCK\n\n## Findings / Changes\n\n### Blocking\n"+
+			"- `a.go:1` — F1: broken\n"+tail+"\n### Non-blocking\nnone\n", nil)
+		j, err := m.Enqueue(fixFromReview(repo, review.ID, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := m.BuildPrompt(get(t, m, j.ID), "", nil, MemoryNotes{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := prompt("\n" + extra + "\n")
+	finding, rest, found := strings.Cut(p, heading)
+	if !found || !strings.Contains(rest, extra) || !strings.Contains(rest, "Answer it too") {
+		t.Fatalf("prompt lacks the unlabelled text under its heading:\n%s", p)
+	}
+	if strings.Contains(finding, extra) {
+		t.Error("the unlabelled text is inside a finding")
+	}
+	if p := prompt(""); strings.Contains(p, heading) {
+		t.Error("a review with every text labelled got the heading")
+	}
+}
+
 // A successful fix started with review queues one control review: kind review, the model, runner and
 // effort of the original review, the fix job's result branch as its base, the original report and the
 // fix report as sources. The job-done line names it.
@@ -705,6 +738,31 @@ func TestReviewMaxFixLoopsConfig(t *testing.T) {
 	for _, body := range []string{`{"review_max_fix_loops": -1}`, `{"review_max_fix_loops": 11}`} {
 		if _, err := loadConfigBody(t, body); err == nil || !strings.Contains(err.Error(), "review_max_fix_loops") {
 			t.Fatalf("%s: %v; want a review_max_fix_loops error", body, err)
+		}
+	}
+}
+
+// Review da17 note 4: the control review has to check the answer to the review's text without an ID, so
+// its brief lists that text. Note 3: reviewers are told what makes a Blocking section unusable.
+func TestControlReviewBriefUnlabelled(t *testing.T) {
+	fix := &store.Job{ID: "fix-1", Title: "fix", Branch: "job/fix-1", BaseCommit: "abc123",
+		ReviewBlocking: []store.BlockingFinding{{ID: "H1", Body: "H1: data loss"}}}
+	rev := &store.Job{ID: "rev-1"}
+	if got := controlReviewBrief(fix, rev); strings.Contains(got, "no ID") {
+		t.Errorf("brief names text without an ID when there is none:\n%s", got)
+	}
+	fix.ReviewUnlabelled = "The importer also drops rows.\n\nAnd it never closes the file."
+	if got := controlReviewBrief(fix, rev); !strings.Contains(got, "Text of that review that has no ID") ||
+		!strings.Contains(got, fix.ReviewUnlabelled) {
+		t.Errorf("brief lacks the review's text without an ID:\n%s", got)
+	}
+	checklist, err := template("prompts/kind-review.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"its own ID first", "names no ID that it does not list", "an ID of an earlier review included"} {
+		if !strings.Contains(checklist, want) {
+			t.Errorf("kind-review.md lacks %q", want)
 		}
 	}
 }

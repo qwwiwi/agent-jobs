@@ -613,13 +613,13 @@ func TestCodexNestedGitDirScan(t *testing.T) {
 	if err := os.Symlink(filepath.Join(work, "a"), filepath.Join(work, "c", "link")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := nestedGitDir(context.Background(), work); got != "a/b/.git" || err != nil {
+	if got, err := nestedGitDir(context.Background(), work, nil); got != "a/b/.git" || err != nil {
 		t.Fatalf("nestedGitDir = %q, %v; want a/b/.git", got, err)
 	}
 	if err := os.RemoveAll(filepath.Join(work, "a")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := nestedGitDir(context.Background(), work); got != "" || err != nil {
+	if got, err := nestedGitDir(context.Background(), work, nil); got != "" || err != nil {
 		t.Fatalf("nestedGitDir without a/ = %q, %v; want none (work/.git not looked into, c/link not followed)", got, err)
 	}
 
@@ -631,7 +631,7 @@ func TestCodexNestedGitDirScan(t *testing.T) {
 		writeSized(t, work2, filepath.Join("many", fmt.Sprintf("f%d.txt", i)), 1, false)
 	}
 	ctx := &cancelAfter{Context: context.Background(), n: 3}
-	if got, err := nestedGitDir(ctx, work2); got != "" || !errors.Is(err, context.Canceled) {
+	if got, err := nestedGitDir(ctx, work2, nil); got != "" || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled scan = %q, %v; want context.Canceled", got, err)
 	}
 	if ctx.n != -1 {

@@ -20,6 +20,9 @@ import (
 // noteUnreadable replaces a milestone's note on the API: the note is an error text that may hold paths.
 const noteUnreadable = "the checklist or the judge verdict could not be read (see agent-jobs milestone <id>)"
 
+// autoStartRefused replaces a task's auto_start_error on the API, for the same reason.
+const autoStartRefused = "the automatic start was refused (see agent-jobs milestone <id>)"
+
 // apiMilestone is v as the API returns it: the repo path cut to its folder name, a note replaced by
 // noteUnreadable, every text field capped (capField).
 func apiMilestone(v jobs.MilestoneView) jobs.MilestoneView {
@@ -29,8 +32,16 @@ func apiMilestone(v jobs.MilestoneView) jobs.MilestoneView {
 	}
 	v.Title, v.Goal, v.Branch, v.ChecklistID, v.CloseNote = capField(v.Title), capField(v.Goal), capField(v.Branch),
 		capField(v.ChecklistID), capField(v.CloseNote)
+	v.AutoStartHeld = capField(v.AutoStartHeld)
 	v.Ready = capList(v.Ready)
 	v.Uncovered = capList(v.Uncovered)
+	if rows := v.Phases; rows != nil {
+		v.Phases = make([]jobs.MilestonePhaseRow, len(rows))
+		for i, p := range rows {
+			p.Key, p.Label, p.State = capField(p.Key), capField(p.Label), capField(p.State)
+			v.Phases[i] = p
+		}
+	}
 	tasks := v.Tasks
 	if tasks != nil {
 		v.Tasks = make([]jobs.MilestoneTaskView, len(tasks))
@@ -38,6 +49,15 @@ func apiMilestone(v jobs.MilestoneView) jobs.MilestoneView {
 	for i, t := range tasks {
 		t.Key, t.Title, t.Status = capField(t.Key), capField(t.Title), capField(t.Status)
 		t.DependsOn, t.Covers, t.Skills = capList(t.DependsOn), capList(t.Covers), capList(t.Skills)
+		// A task's own plan (G03): its repo as the folder name, like the milestone's; the brief capped like
+		// every text field, so the API shows its start.
+		t.Repo = repoName(t.Repo)
+		t.Brief, t.Kind, t.Model, t.Complexity, t.Base = capField(t.Brief), capField(t.Kind), capField(t.Model),
+			capField(t.Complexity), capField(t.Base)
+		t.Paths = capList(t.Paths)
+		if t.AutoStartError != "" {
+			t.AutoStartError = autoStartRefused // the reason is an error text that may hold paths
+		}
 		js := t.Jobs
 		if js != nil {
 			t.Jobs = make([]jobs.MilestoneJobView, len(js))

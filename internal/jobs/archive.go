@@ -590,6 +590,7 @@ type jobMeta struct {
 	ResumedFrom     string     `json:"resumed_from,omitempty"`
 	ScheduleID      string     `json:"schedule_id,omitempty"`
 	Error           string     `json:"error,omitempty"`
+	CommitSkipped   string     `json:"commit_skipped,omitempty"`
 	Attempt         int        `json:"attempt"`
 }
 
@@ -601,6 +602,6 @@ func metaOf(j *store.Job) jobMeta {
 		MaxTurns: j.MaxTurns, MaxBudgetUSD: j.MaxBudgetUSD, TimeoutMinutes: j.TimeoutMinutes, Turns: j.Turns,
 		CostUSD: j.CostUSD, DurationSec: j.DurationSec, CreatedAt: j.CreatedAt, StartedAt: j.StartedAt,
 		FinishedAt: j.FinishedAt, CleanedAt: j.CleanedAt, ResumedFrom: j.ResumedFrom, ScheduleID: j.ScheduleID,
-		Error: j.Error, Attempt: j.Attempt,
+		Error: j.Error, CommitSkipped: j.CommitSkipped, Attempt: j.Attempt,
 	}
 }

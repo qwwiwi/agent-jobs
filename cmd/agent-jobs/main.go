@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,7 +22,7 @@ import (
 	"time"
 	"unicode"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 	"github.com/qwwiwi/agent-jobs/internal/guard"
 	"github.com/qwwiwi/agent-jobs/internal/httpapi"
 	"github.com/qwwiwi/agent-jobs/internal/jobs"
@@ -32,6 +35,11 @@ const usage = `usage: agent-jobs <command> [flags]
 
   init       --agent A                     create state dir, copy owner-rules template,
                                            write orchestrator.md (main-session duties)
+  setup      [--agent A] [--dry-run]       init, then register and start the daemon as a service
+                                           of this user (systemd user unit / launchd agent) and
+                                           wait until it answers; safe to run again. Without
+                                           --agent: the only existing agent, else "main"
+  uninstall  [--agent A]                   stop and remove the service setup made; state stays
   start      --agent A --title T --kind K [--brief TEXT | --brief-file F | stdin]
              (--model M | --complexity light|normal|hard) [--repo PATH [--base REF] [--branch NAME]]
              [--max-turns N] [--max-budget-usd B] [--timeout-minutes M]
@@ -187,8 +195,31 @@ const usage = `usage: agent-jobs <command> [flags]
                                            orchestrator session (JSON on stdin): asks for skills once
                                            per milestone (tasks without a skills list), not on
                                            job_start of a task; never blocks, reads no state
+  hook <bind|brief-reminder|stop|session-end|merge-gate|skills-picker> --source plugin --agent A
+                                           the same hooks as the Claude Code plugin runs them
+                                           (hooks/hooks.json): bind records the session by its
+                                           session_id, with or without tmux; session-end (SessionEnd)
+                                           closes that record; every one exits 0 and fails open, a
+                                           merge refusal is a deny decision on stdout
+  hook wait --source plugin --agent A      Stop hook of the plugin with asyncRewake (JSON on stdin):
+                                           waits while the session has unfinished jobs and wakes it
+                                           when one ends (exit 2, the job-done line on stderr); exit 0
+                                           at once with nothing to wait for or in a tmux session
+  wait --agent A [--session ID] [--timeout 12h]
+                                           the same wait as a background command of a session without
+                                           tmux: prints the job-done line and exits 0 (which wakes the
+                                           session); ends at once when the Stop hook already waits.
+                                           With --timeout it always ends at that time and says which
+                                           jobs still run; without it it says so after 12h, at most
+                                           three times without news, and then waits on silently
   doctor procs --agent A [--kill] [--json] processes that outlived their job or session, running
                                            rows with a dead pid; report only unless --kill
+  doctor --agent A [--fix] [--json]        what is installed twice, by hand and by the plugin (hooks,
+                                           MCP server, skill); --fix removes the hand-installed copies
+                                           that are provably ours, after a backup next to each file
+  doctor delivery --agent A [--session ID] how job-done lines reach the session, in plain words: tmux,
+                                           the plugin's Stop hook, a background wait, or the next
+                                           prompt; without a session id, every open session
   heartbeat run-now --agent A [--dry-run]  one heartbeat now (config heartbeat; the interval is
                                            skipped, the other gates are not); --dry-run prints the
                                            gate result and the decision prompt, no model call
@@ -249,6 +280,10 @@ func main() {
 		os.Exit(runGuard(args, os.Stdin))
 	case "init":
 		err = cmdInit(args)
+	case "setup":
+		err = cmdSetup(args)
+	case "uninstall":
+		err = cmdUninstall(args)
 	case "start":
 		err = cmdStart(args)
 	case "status":
@@ -315,7 +350,13 @@ func main() {
 	case "inbox":
 		err = cmdInbox(args)
 	case "doctor":
-		err = cmdDoctor(args)
+		if len(args) > 0 && args[0] == "delivery" {
+			err = doctorDelivery(args[1:], os.Stdout)
+		} else {
+			err = cmdDoctor(args)
+		}
+	case "wait":
+		os.Exit(runWait(args, os.Stdout, os.Stderr))
 	case "hook":
 		os.Exit(runHook(args, os.Stdin, os.Stdout, os.Stderr, open))
 	case "http-api":
@@ -532,6 +573,90 @@ func open(agent string) (*jobs.Manager, error) {
 	return m, nil
 }
 
+// shippedOrchestratorDocs are the sha256 of every orchestrator.md text agent-jobs has shipped, the
+// current one included (a test keeps it so). A file with one of them is the tool's own and may be
+// replaced by the next version; any other content is the user's.
+var shippedOrchestratorDocs = map[string]bool{
+	"a96932a5122c7180bf9710fa08893f0d2da6a4be1d5a3d26972375a2e5d14008": true,
+	"bb99d8b28d9e8c5c21a3dd077de038b4612c0aaf3dcf3829af97532988eb18e3": true,
+	"075b696b9b4e0d93dc74e980eae95b4fe1d88a6fdf413d7ff217cc414d91a0f3": true,
+	"73845118ab2448f46c0b12a2112b19b27ec45199a47c416fbd920ae84bb8d91f": true,
+	"fa4ca730b8228942ea198f256f7b56bff107ce1daf2d56965f72d5622390c6ae": true,
+	"9251ee0cb53cbd38fbd2fc4a1eac57cacead09e862a43f3403b177b47d6bab21": true,
+	"0ae1aa57cd5fac9bc592cfc0ab0cb07d27aa8e069ab2327ef46b5ae31a03fc88": true,
+	"061be64d3d6d279e71bc5fb756301778294e8fd27624c85efd9c2f37b33a4114": true,
+	"7ca29b2806b6b33d250ced2b613dfe955de9e88cc94e5531e1a04d0bac0e1e10": true,
+	"1e96037e77b245b6b0cc2688de19f45823fe1cd03bc04b25ae1c539518e6638d": true,
+	"ccc94924f9bc8c973ba5e4328da6286f43cd3aa8c5099c0003c72d06251471cb": true,
+	"8b4fedb9e0955347f0eb067903f91aa1a15c345a1824700134efecebe8cda547": true,
+	"60c8575f7c4a49513825d718dc4ddd1089facf112a3faaf59f108ddcd9590431": true,
+	"19c0e1c576f07bb97ab7fb5fbedf957395e7db1c8effc9d63aa08d040c426730": true,
+	"f10e024121680fc78c32415bdb6e04a30f8e3d21bb8d2fdbbbc960447a338cab": true,
+}
+
+// orchestratorDocEdited reports whether <stateDir>/orchestrator.md holds something agent-jobs never
+// shipped: the user's own text, which init and setup do not overwrite. It changes nothing.
+func orchestratorDocEdited(stateDir string) (bool, error) {
+	cur, err := os.ReadFile(filepath.Join(stateDir, "orchestrator.md"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	sum := sha256.Sum256(cur)
+	return !shippedOrchestratorDocs[hex.EncodeToString(sum[:])], nil
+}
+
+// orchestratorDocToMerge reports whether init has something new to offer over an edited file: the
+// file is the user's own and orchestrator.md.new does not hold the shipped text yet. Once it does,
+// the copy is not written again and the advice to merge it is not repeated. It changes nothing.
+func orchestratorDocToMerge(stateDir string) (bool, error) {
+	edited, err := orchestratorDocEdited(stateDir)
+	if err != nil || !edited {
+		return false, err
+	}
+	ob, err := agentjobs.Templates.ReadFile("prompts/orchestrator.md")
+	if err != nil {
+		return false, err
+	}
+	next, err := os.ReadFile(filepath.Join(stateDir, "orchestrator.md.new"))
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !bytes.Equal(next, ob), nil
+}
+
+// writeOrchestratorDoc writes the shipped duties to <stateDir>/orchestrator.md. An edited file
+// (orchestratorDocEdited) is kept and the shipped text goes next to it instead: kept is that path,
+// "" when the copy there is already current (orchestratorDocToMerge).
+func writeOrchestratorDoc(stateDir string) (kept string, err error) {
+	ob, err := agentjobs.Templates.ReadFile("prompts/orchestrator.md")
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return "", err
+	}
+	op := filepath.Join(stateDir, "orchestrator.md")
+	edited, err := orchestratorDocEdited(stateDir)
+	if err != nil {
+		return "", err
+	}
+	if edited {
+		toMerge, err := orchestratorDocToMerge(stateDir)
+		if err != nil || !toMerge {
+			return "", err
+		}
+		op += ".new"
+		kept = op
+	}
+	return kept, os.WriteFile(op, ob, 0o600)
+}
+
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	agent := agentFlag(fs)
@@ -551,19 +676,17 @@ func cmdInit(args []string) error {
 		}
 		fmt.Println(msg)
 	}
-	// The main session's duties ship with the tool and are rewritten on every init (not user-edited).
-	ob, err := agentjobs.Templates.ReadFile("prompts/orchestrator.md")
+	// The main session's duties ship with the tool. A file the user changed is theirs and stays.
+	op := filepath.Join(m.StateDir, "orchestrator.md")
+	kept, err := writeOrchestratorDoc(m.StateDir)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(m.StateDir, 0o700); err != nil {
-		return err
+	if kept != "" {
+		fmt.Printf("main-session duties: %s was edited here and is kept; the new version is next to it: %s (merge it by hand)\n", op, kept)
+	} else {
+		fmt.Printf("main-session duties: %s (add to the agent's instructions: read the report, «Not done / uncertain» first, check the diff)\n", op)
 	}
-	op := filepath.Join(m.StateDir, "orchestrator.md")
-	if err := os.WriteFile(op, ob, 0o600); err != nil {
-		return err
-	}
-	fmt.Printf("main-session duties: %s (add to the agent's instructions: read the report, «Not done / uncertain» first, check the diff)\n", op)
 	p := m.Cfg.OwnerRulesPath
 	if _, err := os.Stat(p); err == nil {
 		fmt.Printf("state: %s\nowner rules already exist: %s\n", m.StateDir, p)
@@ -675,9 +798,14 @@ func cmdStart(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Started from a session's shell: the job-done line is due to that session.
+	m.RecordJobOriginFromEnv(j.ID)
 	fmt.Println(j.ID)
 	if w := m.Cfg.BriefSizeWarning(r.Brief); w != "" {
 		fmt.Fprintln(os.Stderr, "size_warning:", w)
+	}
+	if w := jobs.ReviewUnlabelledWarning(j); w != "" {
+		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
 	for _, overlap := range j.Overlap {
 		fmt.Fprintf(os.Stderr, "overlap: %s paths %s intersect %s (%s)\n", overlap.ID,
@@ -844,6 +972,9 @@ func cmdStatus(args []string) error {
 	}
 	if j.Error != "" {
 		fmt.Printf("error:     %s\n", j.Error)
+	}
+	if j.CommitSkipped != "" {
+		fmt.Printf("commit:    skipped: %s\n", j.CommitSkipped)
 	}
 	return printCrew(m, j)
 }
@@ -1286,6 +1417,7 @@ func cmdResume(args []string) error {
 	if err != nil {
 		return err
 	}
+	m.RecordJobResumeFromEnv(j.ID)
 	fmt.Printf("resume queued %s (limits %d turns · $%g · %dm)\n", j.ID, j.MaxTurns, j.MaxBudgetUSD, j.TimeoutMinutes)
 	return nil
 }
@@ -2322,7 +2454,7 @@ func shown(s string) string {
 
 func cmdDoctor(args []string) error {
 	if len(args) == 0 || args[0] != "procs" {
-		return errors.New("usage: agent-jobs doctor procs --agent A [--kill] [--json]")
+		return cmdDoctorFix(args)
 	}
 	fs := flag.NewFlagSet("doctor procs", flag.ContinueOnError)
 	agent := agentFlag(fs)
@@ -2373,8 +2505,14 @@ func cmdDoctor(args []string) error {
 // silentInsideJob reports whether a command refused inside a job ends there silently with exit 0: the
 // brief reminder and the skills picker always exit 0, and the merge gate is a no-op in a job (a job never
 // merges); they end before any state is opened.
+//
+// Every hook of the plugin (--source plugin) is silent there too: the plugin is installed for the user's
+// own sessions, and a job must not get its hooks.
 func silentInsideJob(cmd string, args []string) bool {
-	return cmd == "hook" && len(args) > 0 && (args[0] == "brief-reminder" || args[0] == "merge-gate" || args[0] == "skills-picker")
+	if cmd != "hook" || len(args) == 0 {
+		return false
+	}
+	return args[0] == "brief-reminder" || args[0] == "merge-gate" || args[0] == "skills-picker" || fromPlugin(args)
 }
 
 // runHook serves the hooks of the orchestrator session (Claude Code hook JSON on stdin):
@@ -2397,10 +2535,17 @@ func silentInsideJob(cmd string, args []string) bool {
 // output, a non-blocking hook error (exit 2 would block); a failed bind keeps the old binding. The
 // brief reminder is softer still: it always exits 0, an error only goes to stderr, and a job context
 // (main's job-role refusal, a job session) stays silent. It reads the store read-only (openReadOnly).
+//
+// With --source plugin the same subcommands, and `hook session-end`, are the hooks of the Claude Code
+// plugin (pluginHook). In a session the plugin serves, bind, stop and brief-reminder without that flag
+// (registered by hand in settings.json) stay quiet, so nothing is injected twice.
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener func(string) (*jobs.Manager, error)) int {
 	sub := ""
 	if len(args) > 0 {
 		sub = args[0]
+	}
+	if fromPlugin(args) {
+		return pluginHook(sub, withoutSource(args[1:]), stdin, stdout, stderr, opener)
 	}
 	if sub == "merge-gate" {
 		return mergeGateHook(args[1:], stdin, stdout, stderr, openReadOnly)
@@ -2409,55 +2554,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener fu
 		return skillsPickerHook(args[1:], stdin, stdout, stderr)
 	}
 	if sub == "brief-reminder" {
-		type answer struct {
-			line string
-			// The emission holds the reminder state lock until the caller commits or releases it.
-			emission      *jobs.HookEmission
-			recordWatcher func() error
-			warn          string
-			err           error
-		}
-		done := make(chan answer, 1)
-		go func() {
-			line, em, record, warn, err := briefReminder(args[1:], stdin, briefReminderOpener)
-			done <- answer{line, em, record, warn, err}
-		}()
-		var a answer
-		select {
-		case a = <-done:
-		case <-time.After(briefReminderTimeout):
-			a.err = fmt.Errorf("no answer within %s", briefReminderTimeout)
-			// A worker that answers late is never delivered: its emission is dropped unrecorded.
-			go func() { (<-done).emission.Release() }()
-		}
-		if a.warn != "" {
-			fmt.Fprintln(stderr, a.warn)
-		}
-		switch {
-		case errors.Is(a.err, jobs.ErrInJobSession):
-			// A job session: silent, like the job-role refusal in main.
-		case a.err != nil:
-			a.emission.Release()
-			fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", a.err, "(no reminder)")
-		case a.line != "":
-			if _, err := fmt.Fprintln(stdout, a.line); err != nil {
-				// Not delivered: nothing is recorded, so the next run injects the block again.
-				a.emission.Release()
-				fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err)
-			} else {
-				if err := a.emission.Commit(); err != nil {
-					fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err, "(emission not recorded)")
-				}
-				if a.recordWatcher != nil {
-					if err := a.recordWatcher(); err != nil {
-						fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err)
-					}
-				}
-			}
-		default:
-			a.emission.Release()
-		}
-		return 0
+		return briefReminderHook(args[1:], stdin, stdout, stderr, false)
 	}
 	fail := func(err error) int {
 		if sub == "bind" {
@@ -2491,6 +2588,9 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener fu
 			return fail(err)
 		}
 		defer m.Close()
+		if m.SettingsHookYields(in.SessionID, true) {
+			return 0
+		}
 		if m.WatcherHookInDirectory(in.Cwd) {
 			if err := m.StartHookEpoch(in.SessionID); err != nil {
 				fmt.Fprintln(stderr, "agent-jobs hook bind:", err)
@@ -2519,24 +2619,94 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener fu
 		return fail(err)
 	}
 	defer m.Close()
-	if holds, err := m.StopHookHolds(in.SessionID); err != nil || !holds {
-		if err != nil {
-			return fail(err)
-		}
+	if m.SettingsHookYields(in.SessionID, false) {
 		return 0
+	}
+	if err := stopDecision(m, in, stdout); err != nil {
+		return fail(err)
+	}
+	return 0
+}
+
+// stopDecision prints the Stop hook's block decision for in's session when it is held and an owner
+// reply is pending; otherwise it prints nothing.
+func stopDecision(m *jobs.Manager, in jobs.StopHookInput, stdout io.Writer) error {
+	if holds, err := m.StopHookHolds(in.SessionID); err != nil || !holds {
+		return err
 	}
 	pending, _, err := m.OwnerPending()
 	if err != nil {
-		return fail(err)
+		return err
 	}
 	out := jobs.StopHookDecisionCapped(in, pending, m.Config().Hooks.Max())
 	if out == nil {
-		return 0
+		return nil
 	}
 	if err := json.NewEncoder(stdout).Encode(out); err != nil {
-		return fail(err)
+		return err
 	}
 	m.RecordInjection(jobs.InjectStop, out.Reason)
+	return nil
+}
+
+// briefReminderHook is `hook brief-reminder` around briefReminder: bounded by briefReminderTimeout, always
+// exit 0. plugin is true for the plugin's hook (briefReminder).
+func briefReminderHook(args []string, stdin io.Reader, stdout, stderr io.Writer, plugin bool) int {
+	type answer struct {
+		line string
+		// The emission holds the reminder state lock until the caller commits or releases it.
+		emission      *jobs.HookEmission
+		recordWatcher func() error
+		warn          string
+		err           error
+	}
+	started := time.Now()
+	var net *promptNet
+	if plugin {
+		stdin, net = startPromptNet(args, stdin)
+	}
+	done := make(chan answer, 1)
+	go func() {
+		line, em, record, warn, err := briefReminder(args, stdin, briefReminderOpener, plugin)
+		done <- answer{line, em, record, warn, err}
+	}()
+	var a answer
+	select {
+	case a = <-done:
+	case <-time.After(briefReminderTimeout):
+		a.err = fmt.Errorf("no answer within %s", briefReminderTimeout)
+		// A worker that answers late is never delivered: its emission is dropped unrecorded.
+		go func() { (<-done).emission.Release() }()
+	}
+	// The job-done lines no waiter delivered follow the reminders (the plugin's hook only).
+	defer func() { net.finish(stdout, max(time.Until(started.Add(briefReminderTimeout)), 300*time.Millisecond)) }()
+	if a.warn != "" {
+		fmt.Fprintln(stderr, a.warn)
+	}
+	switch {
+	case errors.Is(a.err, jobs.ErrInJobSession):
+		// A job session: silent, like the job-role refusal in main.
+	case a.err != nil:
+		a.emission.Release()
+		fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", a.err, "(no reminder)")
+	case a.line != "":
+		if _, err := fmt.Fprintln(stdout, a.line); err != nil {
+			// Not delivered: nothing is recorded, so the next run injects the block again.
+			a.emission.Release()
+			fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err)
+		} else {
+			if err := a.emission.Commit(); err != nil {
+				fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err, "(emission not recorded)")
+			}
+			if a.recordWatcher != nil {
+				if err := a.recordWatcher(); err != nil {
+					fmt.Fprintln(stderr, "agent-jobs hook brief-reminder:", err)
+				}
+			}
+		}
+	default:
+		a.emission.Release()
+	}
 	return 0
 }
 
@@ -2550,10 +2720,46 @@ const mergeGateTimeout = 5 * time.Second
 // no-op, like the job-role refusal in main. A merge it cannot read runs (exit 0) with a warning as hook
 // JSON on stdout (mergeGateWarningJSON).
 func mergeGateHook(args []string, stdin io.Reader, stdout, stderr io.Writer, opener func(string) (*jobs.Manager, error)) int {
-	block := func(reason string) int {
-		fmt.Fprintln(stderr, reason)
+	r := mergeGateDecide(args, stdin, opener)
+	switch {
+	case r.refusal != "":
+		fmt.Fprintln(stderr, r.refusal)
 		return 2
+	case r.failure != "":
+		fmt.Fprintln(stderr, r.failure)
+		return 2
+	case r.warning != "":
+		mergeGateWarn(r.agent, r.warning, stdout, stderr)
 	}
+	return 0
+}
+
+// mergeGateWarn lets the command run with a warning. Claude Code drops the stderr of a hook that exits
+// 0, so the warning is hook JSON on stdout (mergeGateWarningJSON).
+func mergeGateWarn(agent, warning string, stdout, stderr io.Writer) {
+	if err := json.NewEncoder(stdout).Encode(mergeGateWarningJSON(warning)); err != nil {
+		fmt.Fprintln(stderr, warning) // the transcript still has it; the warning never blocks
+	} else if err := recordInjection(agent, jobs.InjectMergeGate, warning); err != nil {
+		fmt.Fprintln(stderr, "agent-jobs hook merge-gate:", err)
+	}
+}
+
+// mergeGateResult is what the merge gate found for one Bash call; all empty allows it.
+type mergeGateResult struct {
+	// refusal is a decision the gate made on purpose: the call must not run.
+	refusal string
+	// failure says why the gate could not decide. The hook from settings.json blocks on it (fail closed);
+	// the plugin's hook lets the call run (pluginMergeGate).
+	failure string
+	// unreadable is true when the failure is the hook input itself: nothing is known about the call.
+	unreadable bool
+	// warning goes with a merge the gate cannot read; the call runs.
+	warning string
+	agent   string
+}
+
+// mergeGateDecide reads the PreToolUse input and checks the call (see mergeGateHook).
+func mergeGateDecide(args []string, stdin io.Reader, opener func(string) (*jobs.Manager, error)) mergeGateResult {
 	fs := flag.NewFlagSet("hook merge-gate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	agent := agentFlag(fs)
@@ -2563,7 +2769,7 @@ func mergeGateHook(args []string, stdin io.Reader, stdout, stderr io.Writer, ope
 	}
 	in, err := jobs.ParsePreToolUseInput(stdin)
 	if err != nil {
-		return block(jobs.MergeGatePrefix + "unreadable hook input (" + jobs.Printable(err.Error(), 200) + ")")
+		return mergeGateResult{failure: jobs.MergeGatePrefix + "unreadable hook input (" + jobs.Printable(err.Error(), 200) + ")", unreadable: true}
 	}
 	if in.ToolName == "Bash" {
 		// The session's own agent is the one this hook is registered for, by the --agent flag of the
@@ -2578,15 +2784,22 @@ func mergeGateHook(args []string, stdin io.Reader, stdout, stderr io.Writer, ope
 			})
 		}
 		if r := jobs.RetireRefusal(in.Command, own); r != "" {
-			return block(r)
+			return mergeGateResult{refusal: r}
 		}
 	}
 	if in.ToolName != "Bash" || !jobs.MergeGateNeeded(in.Command) {
-		return 0
+		return mergeGateResult{}
 	}
 	if flagErr != nil {
-		return block(jobs.MergeGatePrefix + "the hook is misconfigured (" + flagErr.Error() + "); register it as " +
-			"agent-jobs hook merge-gate --agent A")
+		return mergeGateResult{failure: jobs.MergeGatePrefix + "the hook is misconfigured (" + flagErr.Error() + "); register it as " +
+			"agent-jobs hook merge-gate --agent A"}
+	}
+	// Everything above is decided without an agent. The check of a merge is not: it reads the agent's
+	// checklists. The plugin's hook comes here without one when several agents are set up and
+	// AGENT_JOBS_AGENT names none (scripts/plugin-hook.sh).
+	if *agent == "" {
+		return mergeGateResult{failure: jobs.MergeGatePrefix + "no agent is named for this session, so there is no checklist to check the merge against " +
+			"(with several agents on this machine, set AGENT_JOBS_AGENT in the env block of the Claude Code settings; a hook registered by hand takes --agent A)"}
 	}
 	type answer struct {
 		reason  string
@@ -2612,21 +2825,13 @@ func mergeGateHook(args []string, stdin io.Reader, stdout, stderr io.Writer, ope
 	}
 	switch {
 	case errors.Is(a.err, jobs.ErrInJobSession):
-		return 0
+		return mergeGateResult{}
 	case a.err != nil:
-		return block(jobs.MergeGatePrefix + "cannot check the merge (" + jobs.RedactPrintable(a.err.Error(), 300) + ")")
+		return mergeGateResult{failure: jobs.MergeGatePrefix + "cannot check the merge (" + jobs.RedactPrintable(a.err.Error(), 300) + ")"}
 	case a.reason != "":
-		return block(a.reason)
-	case a.warning != "":
-		// The command runs (exit 0). Claude Code drops the stderr of a hook that exits 0, so the warning is
-		// hook JSON on stdout (mergeGateWarningJSON).
-		if err := json.NewEncoder(stdout).Encode(mergeGateWarningJSON(a.warning)); err != nil {
-			fmt.Fprintln(stderr, a.warning) // the transcript still has it; the warning never blocks
-		} else if err := recordInjection(*agent, jobs.InjectMergeGate, a.warning); err != nil {
-			fmt.Fprintln(stderr, "agent-jobs hook merge-gate:", err)
-		}
+		return mergeGateResult{refusal: a.reason}
 	}
-	return 0
+	return mergeGateResult{warning: a.warning, agent: *agent}
 }
 
 // preToolUseOutput is the PreToolUse hook JSON the merge hook prints with a warning.
@@ -2682,7 +2887,10 @@ func writeBindReminder(m *jobs.Manager, stdout, stderr io.Writer, category strin
 //
 // The returned emission holds the dedupe state lock for the pending-outcome and watcher blocks.
 // The caller commits it when line reaches stdout or releases it on failure.
-func briefReminder(args []string, stdin io.Reader, opener func(string) (*jobs.Manager, error)) (string, *jobs.HookEmission, func() error, string, error) {
+//
+// plugin says which registration runs: the plugin's hook speaks only in a session the plugin serves,
+// the one from settings.json only in a session it does not, so the two never both speak.
+func briefReminder(args []string, stdin io.Reader, opener func(string) (*jobs.Manager, error), plugin bool) (string, *jobs.HookEmission, func() error, string, error) {
 	fs := flag.NewFlagSet("hook brief-reminder", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	agent := agentFlag(fs)
@@ -2702,6 +2910,12 @@ func briefReminder(args []string, stdin io.Reader, opener func(string) (*jobs.Ma
 		return "", nil, nil, "", err
 	}
 	defer m.Close()
+	if serves, err := m.PluginServes(in.SessionID); serves != plugin {
+		// A record that cannot be read: the settings hook goes on as it always did, the plugin's stays quiet.
+		if plugin || err == nil {
+			return "", nil, nil, "", nil
+		}
+	}
 	line, err := m.BriefReminder(in)
 	if err != nil {
 		return "", nil, nil, "", err

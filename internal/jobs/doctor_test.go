@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -570,6 +571,27 @@ func TestDoctorProcsTmpBinaryDespiteStrayMarker(t *testing.T) {
 		}
 		if !pidAlive(c.Process.Pid) {
 			t.Fatalf("%s: doctor --kill ended a suspect", name)
+		}
+	}
+}
+
+// Review 130d: the command line of a process the job left running goes into the job's error, which is
+// searched for notes of agent-jobs. One that spells a note is left out, the process is still named.
+func TestSweepEscapedCommandSpellsNoNote(t *testing.T) {
+	m := newManager(t)
+	for i, note := range []string{ReasonSurvivors, ReviewChangedWarning, NoteNoSummary} {
+		id := fmt.Sprintf("sweep-note-%d-%d", i, os.Getpid())
+		finished := time.Now()
+		insertJob(t, m, id, store.StatusFailed, &finished, nil)
+		// A session leader: reported as left running, never killed.
+		p := spawnOwn(t, []string{JobEnvVar + "=" + id}, "sh", "-c", "sleep 300; :", note)
+		waitFor(t, "spawned process", 5*time.Second, func() bool { return procMarker(p.Process.Pid) == id })
+		got := m.sweepEscaped(id)
+		if strings.Contains(got, "needs Linux /proc") {
+			t.Skip("no /proc")
+		}
+		if !strings.Contains(got, fmt.Sprintf("left running: pid %d ", p.Process.Pid)) || spellsNote(got) {
+			t.Errorf("%q: sweep note %q", note, got)
 		}
 	}
 }

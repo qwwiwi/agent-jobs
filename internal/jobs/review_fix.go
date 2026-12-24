@@ -15,57 +15,58 @@ import (
 // control review with the same model, runner and effort as the original review.
 
 // resolveReview validates the review/control_review parameters of a start request. For a fix job
-// started from a review it returns the blocking findings of the review's report and adds the report to
-// the request's sources (once). control tells whether a control review is chained.
-func (m *Manager) resolveReview(r *StartRequest) (findings []store.BlockingFinding, control bool, err error) {
+// started from a review it returns the blocking findings of the review's report and the Blocking text
+// that has no ID, and adds the report to the request's sources (once). control tells whether a control
+// review is chained.
+func (m *Manager) resolveReview(r *StartRequest) (findings []store.BlockingFinding, unlabelled string, control bool, err error) {
 	if r.Review == "" {
 		if r.ControlReview != nil {
-			return nil, false, errors.New("control_review needs review: it chains a control review after a fix started from a review")
+			return nil, "", false, errors.New("control_review needs review: it chains a control review after a fix started from a review")
 		}
 		if r.Design != "" || r.LoopOverride != nil {
-			return nil, false, errors.New("design and loop_override need review: they bypass the fix-loop cap of a fix started from a review")
+			return nil, "", false, errors.New("design and loop_override need review: they bypass the fix-loop cap of a fix started from a review")
 		}
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	if r.Kind != "fix" {
-		return nil, false, fmt.Errorf("review: only a fix job can be started from a review (kind is %q)", r.Kind)
+		return nil, "", false, fmt.Errorf("review: only a fix job can be started from a review (kind is %q)", r.Kind)
 	}
 	if r.RepoPath == "" {
-		return nil, false, errors.New("review: a fix job started from a review needs a repo (the control review reads its result branch)")
+		return nil, "", false, errors.New("review: a fix job started from a review needs a repo (the control review reads its result branch)")
 	}
 	rev, err := m.Store.Get(r.Review)
 	if err != nil {
-		return nil, false, fmt.Errorf("review: job %q not found: %w", r.Review, err)
+		return nil, "", false, fmt.Errorf("review: job %q not found: %w", r.Review, err)
 	}
 	switch {
 	case rev.Agent != m.Agent:
-		return nil, false, fmt.Errorf("review: job %s must belong to the same agent (%s)", rev.ID, m.Agent)
+		return nil, "", false, fmt.Errorf("review: job %s must belong to the same agent (%s)", rev.ID, m.Agent)
 	case rev.Kind != "review":
-		return nil, false, fmt.Errorf("review: job %s is a %s job, not a review job", rev.ID, rev.Kind)
+		return nil, "", false, fmt.Errorf("review: job %s is a %s job, not a review job", rev.ID, rev.Kind)
 	case rev.Status == store.StatusQueued || rev.Status == store.StatusRunning || rev.Status == store.StatusStopped:
-		return nil, false, fmt.Errorf("review: job %s is %s, not finished: start the fix after the review has succeeded", rev.ID, rev.Status)
+		return nil, "", false, fmt.Errorf("review: job %s is %s, not finished: start the fix after the review has succeeded", rev.ID, rev.Status)
 	case rev.Status != store.StatusSucceeded:
-		return nil, false, fmt.Errorf("review: job %s did not succeed (%s): its report cannot be trusted as a fix brief", rev.ID, rev.Status)
+		return nil, "", false, fmt.Errorf("review: job %s did not succeed (%s): its report cannot be trusted as a fix brief", rev.ID, rev.Status)
 	}
 	if err := m.checkFixLoopCap(r); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	origin := "job:" + rev.ID
 	b, err := m.readSourceFile(origin)
 	if err != nil {
-		return nil, false, fmt.Errorf("review: %w", err)
+		return nil, "", false, fmt.Errorf("review: %w", err)
 	}
 	report := string(b)
-	findings, err = ParseBlocking(report)
+	findings, unlabelled, err = ParseBlocking(report)
 	switch {
 	case errors.Is(err, ErrNothingToFix):
 		v := ReviewVerdict(report)
 		if v == "" {
 			v = "no verdict line"
 		}
-		return nil, false, fmt.Errorf("review %s (%s): %w: there is no blocking finding to close", rev.ID, v, err)
+		return nil, "", false, fmt.Errorf("review %s (%s): %w: there is no blocking finding to close", rev.ID, v, err)
 	case err != nil:
-		return nil, false, fmt.Errorf("review %s: %w", rev.ID, err)
+		return nil, "", false, fmt.Errorf("review %s: %w", rev.ID, err)
 	}
 	if !slices.Contains(r.Sources, origin) {
 		r.Sources = append(slices.Clone(r.Sources), origin)
@@ -74,7 +75,18 @@ func (m *Manager) resolveReview(r *StartRequest) (findings []store.BlockingFindi
 	if r.ControlReview != nil {
 		control = *r.ControlReview
 	}
-	return findings, control, nil
+	return findings, unlabelled, control, nil
+}
+
+// ReviewUnlabelledWarning is what the caller who started fix job j is told when the review's Blocking
+// section holds text with no finding ID: it quotes its first 160 characters. "" when there is none.
+func ReviewUnlabelledWarning(j *store.Job) string {
+	if j.ReviewUnlabelled == "" {
+		return ""
+	}
+	// 161: the 160 quoted characters and the ellipsis of a longer text.
+	return fmt.Sprintf("review %s: the Blocking section holds text with no finding ID after its last item. The fix job is asked "+
+		"to answer it, check that it is not a lost finding: %q", j.Review, RedactPrintable(j.ReviewUnlabelled, 161))
 }
 
 // Fix-loop cap (v0.8.2 G04, G05): the default and the ceiling of config review_max_fix_loops.
@@ -183,6 +195,11 @@ func renderReviewBlocking(j *store.Job) string {
 	for _, f := range j.ReviewBlocking {
 		fmt.Fprintf(&b, "### %s\n\n%s\n\n", f.ID, f.Body)
 	}
+	if j.ReviewUnlabelled != "" {
+		fmt.Fprintf(&b, "### Text of the review that has no ID\n\nThis text follows the last finding in the review's Blocking section "+
+			"and belongs to none of the IDs above. Answer it too: close every problem it names, and say in your report, point by point, "+
+			"closed / not closed / not a finding, with evidence.\n\n%s\n\n", j.ReviewUnlabelled)
+	}
 	return b.String()
 }
 
@@ -282,6 +299,11 @@ func controlReviewBrief(fix, rev *store.Job) string {
 	for _, f := range fix.ReviewBlocking {
 		first, _, _ := strings.Cut(f.Body, "\n")
 		fmt.Fprintf(&b, "- %s\n", Printable(strings.TrimSpace(first), 240))
+	}
+	if fix.ReviewUnlabelled != "" {
+		fmt.Fprintf(&b, "\nText of that review that has no ID (it follows the last finding in its Blocking section and the fix job had "+
+			"to answer it). Check each point of it too, as in step 1, and write `closed|open|not a finding · evidence` for it:\n\n%s\n",
+			fix.ReviewUnlabelled)
 	}
 	return b.String()
 }

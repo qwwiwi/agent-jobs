@@ -1,0 +1,13 @@
+{
+  "name": "agent-jobs",
+  "owner": {
+    "name": "Dashi Eshiev"
+  },
+  "plugins": [
+    {
+      "name": "agent-jobs",
+      "source": "./",
+      "description": "Background jobs for Claude Code: long work runs as separate one-shot agents with their own git worktree, limits and a fixed report."
+    }
+  ]
+}

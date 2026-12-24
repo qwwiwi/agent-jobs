@@ -44,6 +44,11 @@ var hotConfigKeys = map[string]bool{
 	"idle_after_result_seconds": true, "job_dir_note_mb": true, "size_required": true,
 	"prepare": true, "codex_read_dirs": true, "slo": true,
 	"gate_timeout_minutes": true, "gate_max_parallel": true,
+	"start_gate": true, "start_min_free_mb": true, "start_max_load_per_core": true,
+	"start_gate_max_wait_minutes": true, "prepare_parallel": true,
+	// The kill switch of the automatic starts acts at once; their gate command (auto_start_gate_cmd) is
+	// restart-only on purpose: a command the daemon runs changes only with the daemon.
+	"auto_start": true,
 }
 
 func (w *ConfigReloader) changed(id FileIdentity, exists bool) bool {

@@ -29,6 +29,8 @@ type AttemptView struct {
 	CostEstimateUSD *float64 `json:"cost_estimate_usd,omitempty"`
 	DurationSec     int      `json:"duration_sec"`
 	Error           string   `json:"error,omitempty"`
+	// CommitSkipped is why the wrapper did not commit the attempt's changes (codex write jobs).
+	CommitSkipped string `json:"commit_skipped,omitempty"`
 	// Context is the orchestrator update the attempt was resumed with (empty for the first).
 	Context   string `json:"context,omitempty"`
 	StartedAt string `json:"started_at,omitempty"`
@@ -48,13 +50,13 @@ func attemptViews(m *jobs.Manager, j *store.Job) ([]AttemptView, error) {
 		out = append(out, AttemptView{N: a.N, Mode: a.Mode, Status: a.Status, SessionID: a.SessionID,
 			MaxTurns: a.MaxTurns, MaxBudgetUSD: a.MaxBudgetUSD, TimeoutMinutes: a.TimeoutMinutes, Turns: a.Turns,
 			CostUSD: a.CostUSD, CostUnknown: a.CostUnknown, CostEstimateUSD: a.CostEstimateUSD, DurationSec: a.DurationSec,
-			Error: a.Error, Context: a.Context,
+			Error: a.Error, CommitSkipped: a.CommitSkipped, Context: a.Context,
 			StartedAt: fmtTS(a.StartedAt), Report: filepath.Join(dir, jobs.AttemptReportName(a.N))})
 	}
 	out = append(out, AttemptView{N: j.Attempt, Mode: j.RunMode, Status: j.Status, SessionID: j.SessionID,
 		MaxTurns: j.MaxTurns, MaxBudgetUSD: j.MaxBudgetUSD, TimeoutMinutes: j.TimeoutMinutes, Turns: j.Turns,
 		CostUSD: j.CostUSD, CostUnknown: j.CostUnknown, CostEstimateUSD: j.CostEstimateUSD, DurationSec: j.DurationSec,
-		Error: j.Error, Context: j.PendingContext,
+		Error: j.Error, CommitSkipped: j.CommitSkipped, Context: j.PendingContext,
 		StartedAt: fmtTS(j.StartedAt), Report: filepath.Join(dir, "report.md")})
 	return out, nil
 }
@@ -123,6 +125,8 @@ func addJobResume(s *sdk.Server, d Deps) {
 		if err != nil {
 			return nil, JobView{}, fmt.Errorf("job_resume rejected: %w", err)
 		}
+		// The line of the new attempt is due to the session that resumed the job.
+		d.Manager.RecordJobResumeFromEnv(cur.ID)
 		return nil, view(d.Manager, cur), nil
 	})
 }

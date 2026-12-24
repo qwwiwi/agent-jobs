@@ -70,6 +70,8 @@ echo "{\"type\":\"thread.started\",\"thread_id\":\"$tid\"}"
 echo '{"type":"turn.started"}'
 if [[ $prompt =~ FAKE_CODEX_SLEEP=([0-9]+) ]]; then sleep "${BASH_REMATCH[1]}"; fi
 if [[ $prompt == *FAKE_CODEX_WRITE* ]]; then echo written > codex-wrote.txt; fi
+if [[ $prompt == *FAKE_CODEX_BIGFILE* ]]; then truncate -s 21M big.bin; fi
+if [[ $prompt =~ FAKE_CODEX_BIGNAME=\{([^}]*)\} ]]; then truncate -s 21M "${BASH_REMATCH[1]}"; fi
 if [[ $prompt == *FAKE_CODEX_COMMITMSG* ]]; then printf 'Add codex-wrote.txt\n\nWritten by the fake codex.\n' > ../progress/COMMIT_MSG; fi
 echo '{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"thinking"}}'
 if [[ $prompt == *FAKE_CODEX_NOCMD* ]]; then
@@ -83,6 +85,9 @@ echo '{"type":"item.started","item":{"id":"item_1","type":"command_execution","c
 if [[ $prompt == *FAKE_CODEX_BWRAP* ]]; then
   # What codex prints when bwrap cannot set up the sandbox's network namespace (issue #81).
   echo '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc ls","aggregated_output":"bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n","exit_code":1,"status":"failed"}}'
+elif [[ $prompt =~ FAKE_CODEX_CMDFAIL=\{([^}]*)\} ]]; then
+  # A command of the job's choice that prints this line and fails.
+  echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"x\",\"aggregated_output\":\"${BASH_REMATCH[1]}\\n\",\"exit_code\":1,\"status\":\"failed\"}}"
 elif [[ $prompt == *FAKE_CODEX_ALLFAIL* ]]; then
   echo '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"ls","aggregated_output":"ls: cannot open directory .: Permission denied\n","exit_code":2,"status":"failed"}}'
   echo '{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"cat go.mod","aggregated_output":"","exit_code":1,"status":"failed"}}'

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 )
 
 // The kind checklists tell a job that touches UI to run <job dir>/tools/ui-check.mjs: prepare puts the

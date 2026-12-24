@@ -17,7 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 )
 
 // Project cards: short per-project notes (stack, check runner, what not to touch, known traps) that

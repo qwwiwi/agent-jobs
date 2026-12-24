@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local checks (no CI): commit/PR titles, changelog fragments, formatting, vet, tests.
+# Local checks (no CI): commit/PR titles, changelog fragments, plugin manifests, formatting, vet, tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,6 +21,16 @@ fi
 
 echo "== changelog fragments"
 go run ./cmd/changelog --validate
+
+# The Claude Code plugin (.claude-plugin/): our own manifest check always runs (no network, no claude
+# CLI needed); the CLI's validator runs next to it when the CLI is installed.
+echo "== plugin manifests"
+go run ./cmd/plugincheck
+if command -v claude >/dev/null 2>&1; then
+  claude plugin validate .
+else
+  echo "claude CLI not found: skipped claude plugin validate"
+fi
 
 echo "== gofmt"
 unformatted="$(gofmt -l .)"

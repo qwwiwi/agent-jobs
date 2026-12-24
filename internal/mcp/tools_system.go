@@ -32,6 +32,10 @@ type SystemDoctorOutput struct {
 	Queue    jobs.QueueStatus `json:"queue"`
 	Procs    jobs.ProcsReport `json:"processes"`
 	Hooks    []jobs.Check     `json:"hooks"`
+	// Delivery says in plain words how job-done lines reach the session this server belongs to (tmux,
+	// the plugin's Stop hook, a background wait, the next prompt); every open session when this server
+	// does not know its own.
+	Delivery []string `json:"delivery"`
 	// Daily is the daily automation (prune + doctor procs, report only) and its last run.
 	Daily jobs.DailyStatus `json:"daily"`
 	// Undelivered are notify_owner notifications of the last 24 h that did not reach the session.
@@ -70,6 +74,9 @@ type SystemDoctorOutput struct {
 	// retired (with the audit record of who retired it and on which owner word) or shipped (with the sha;
 	// not gated until a new approval, #99).
 	MergeGate []jobs.MergeGateView `json:"merge_gate"`
+	// DoubleInstall is what `agent-jobs doctor` finds: hand-installed hooks, MCP entries and skill that
+	// the plugin now provides too, by file and entry. Read-only here; `agent-jobs doctor --fix` removes them.
+	DoubleInstall *jobs.DoctorFixReport `json:"double_install,omitempty"`
 }
 
 // MCPServerStatus is system_doctor's view of the orchestrator MCP server: a long-lived process that an
@@ -116,6 +123,9 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			"on a sha now on origin's default branch: merges are not gated until a new approval); a retired one carries retirement, " +
 			"the audit record: by owner (his terminal) or by agent with the agent, the owner's message_id and quote as the agent " +
 			"stated them, session (the agent session the command ran in, as the CLI found it), when, and the retired approval's checklist id, version and hash. " +
+			"and double_install: what is installed twice, by hand and by the plugin (the same report as `agent-jobs doctor`, by file and entry: " +
+			"remove = `agent-jobs doctor --fix` would remove it, review = check by hand, keep = it has to stay; plugin.proven says whether the plugin " +
+			"is proven installed and enabled); read-only here, nothing is fixed, and removable entries are listed in warnings. " +
 			"When enabled, watcher lists the active parts, last passes and open findings by word. ok=false lists the problems.",
 	}, func(_ context.Context, _ *sdk.CallToolRequest, _ SystemDoctorInput) (*sdk.CallToolResult, SystemDoctorOutput, error) {
 		m := d.Manager
@@ -124,6 +134,8 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 		if out.Queue, err = m.Queue(); err != nil {
 			return nil, out, err
 		}
+		session, _ := jobs.OriginFromEnv()
+		out.Delivery = m.DeliveryPath(session)
 		if out.Procs, err = m.DoctorProcs(false); err != nil {
 			return nil, out, fmt.Errorf("doctor procs: %w", err)
 		}
@@ -131,6 +143,7 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			out.Problems = append(out.Problems, "job "+id+": sandbox containers not removed yet (containers.pending; docker "+
 				"failed, retried every tick)")
 		}
+		addDoubleInstall(m, &out)
 		if out.Undelivered, err = m.UndeliveredNotifications(); err != nil {
 			out.Problems = append(out.Problems, "owner notifications: "+err.Error())
 		} else if n := len(out.Undelivered); n > 0 {

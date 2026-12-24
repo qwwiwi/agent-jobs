@@ -142,6 +142,10 @@ func TestHookMergeGateRetireNeedsHookAgent(t *testing.T) {
 	if code != 2 || !strings.HasPrefix(errb.String(), jobs.MergeGatePrefix) || !strings.Contains(errb.String(), "--agent") {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
+	// Review 2b22 N2: a plugin user registered nothing by hand; their fix is AGENT_JOBS_AGENT.
+	if !strings.Contains(errb.String(), "AGENT_JOBS_AGENT") {
+		t.Fatalf("the refusal does not name AGENT_JOBS_AGENT: %q", errb.String())
+	}
 }
 
 // A merge hook registered without --agent has no identity for the retirement check: AGENT_JOBS_AGENT it

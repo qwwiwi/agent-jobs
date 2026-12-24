@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 	"github.com/qwwiwi/agent-jobs/internal/checklist"
 	"github.com/qwwiwi/agent-jobs/internal/guard"
 	"github.com/qwwiwi/agent-jobs/internal/store"

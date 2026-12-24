@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$(uname -s)" != "Linux" ]; then
-  echo "install-linux: Linux only (macOS: see launchd/ in README)" >&2
+  echo "install-linux: Linux only (macOS: see deploy/launchd/ in README)" >&2
   exit 1
 fi
 if [ "$(id -u)" = "0" ]; then

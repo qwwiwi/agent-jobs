@@ -59,9 +59,10 @@ func CodexCommitMessagePath(jobDir string) string {
 }
 
 // commitCodexWork commits what a codex write job left in its worktree, once, after the run and after
-// the job's processes are gone: everything is staged (`git add -A`: untracked files too, ignored ones
-// not) when the changes, listed by a status whose output is capped, are within codexCommitMax, and
-// committed with the job's git environment (GitEnv: no hooks, fsmonitor or other programs;
+// the job's processes are gone: a worktree holding a nested git repository gets no commit (the scan reads
+// every directory git may enter, codexIgnore); else everything is staged (`git add -A`: untracked files
+// too, ignored ones not) when the changes, listed by a status whose output is capped, are within
+// codexCommitMax, and committed with the job's git environment (GitEnv: no hooks, fsmonitor or other programs;
 // commit.gpgSign off) and the job identity of the launch (codexJobIdentity) as author and committer, on
 // the worktree's admin dir recorded at creation (worktree.json), never through a .git file in work/.
 // The message is the job's CodexCommitMessageFile when it is a regular file with text and without an
@@ -102,26 +103,21 @@ func commitCodexWorkCtx(ctx context.Context, jobDir, id string) string {
 	if err != nil {
 		return fmt.Sprintf("codex commit skipped: worktree.json: %v", err)
 	}
-	// Before any git command: git runs a submodule's status (and so its filter drivers) with the
-	// submodule's own config and without GitEnv's command-level overrides.
-	if nested, err := nestedGitDir(ctx, work); err != nil {
-		return fmt.Sprintf("codex commit skipped: worktree scan: %v", err)
-	} else if nested != "" {
-		return "codex commit skipped: the worktree holds a nested git repository (" + nested + ")"
-	}
-	// Before GitEnv, which would create a missing gitconfig empty.
-	name, email, err := codexJobIdentity(ctx, abs)
-	if err != nil {
-		return "codex commit skipped: the job's git identity: " + err.Error()
-	}
+	// Before GitEnv, which would create a missing gitconfig empty. A launch without an identity fails the
+	// commit only once there is something to commit.
+	name, email, identityErr := codexJobIdentity(ctx, abs)
 	env, err := GitEnv(abs, os.Environ())
 	if err != nil {
 		return fmt.Sprintf("codex commit skipped: git environment: %v", err)
 	}
-	// runCapped runs git with at most limit bytes of stdout: past them the output pipe closes, so git stops.
-	runCapped := func(limit int, extraEnv []string, args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + info.GitDir, "--work-tree=" + work}, args...)...)
-		cmd.Dir, cmd.Env = work, append(slices.Clip(env), extraEnv...)
+	// runIn runs git on work tree tree with stdin and at most limit bytes of stdout: past them the output
+	// pipe closes, so git stops.
+	runIn := func(tree, stdin string, limit int, extraEnv []string, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + info.GitDir, "--work-tree=" + tree}, args...)...)
+		cmd.Dir, cmd.Env = tree, append(slices.Clip(env), extraEnv...)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
 		var stderr bytes.Buffer
 		stdout := &cappedOutput{max: limit}
 		cmd.Stdout, cmd.Stderr = stdout, &limitedWriter{w: &stderr, n: 4 << 10}
@@ -138,7 +134,22 @@ func commitCodexWorkCtx(ctx context.Context, jobDir, id string) string {
 		}
 		return stdout.buf.String(), nil
 	}
+	runCapped := func(limit int, extraEnv []string, args ...string) (string, error) {
+		return runIn(work, "", limit, extraEnv, args...)
+	}
 	run := func(args ...string) (string, error) { return runCapped(codexCommitOutputMax, nil, args...) }
+	// Before any git command that reads the worktree's files: git runs a submodule's status (and so its
+	// filter drivers) with the submodule's own config and without GitEnv's command-level overrides. The
+	// scan's own git commands (codexIgnore) read the index, the ignore files and the base commit only.
+	ignore := &codexIgnore{jobDir: abs, work: work, git: func(tree, stdin string, limit int, args ...string) (string, error) {
+		return runIn(tree, stdin, limit, nil, args...)
+	}}
+	defer ignore.close()
+	if nested, err := nestedGitDir(ctx, work, ignore.skip); err != nil {
+		return fmt.Sprintf("codex commit skipped: worktree scan: %v", err)
+	} else if nested != "" {
+		return "codex commit skipped: the worktree holds a nested git repository (" + nested + ")"
+	}
 	cfg, err := run(repoDriversArgs...)
 	if err != nil {
 		return "codex commit skipped: " + err.Error()
@@ -154,6 +165,9 @@ func commitCodexWorkCtx(ctx context.Context, jobDir, id string) string {
 	}
 	if status == "" {
 		return "codex commit: no changes in the worktree"
+	}
+	if identityErr != nil {
+		return "codex commit skipped: the job's git identity: " + identityErr.Error()
 	}
 	paths, err := statusPaths(status)
 	if err != nil {
@@ -232,28 +246,16 @@ var codexScanMax = 200000
 
 // nestedGitDir returns the first `.git` (a dir, a file or a link) it meets below work other than
 // work/.git itself, which it does not look into, relative to work and slash-separated, or "". Links are
-// not followed. It reads each directory codexScanBatch entries at a time, checks ctx before each batch and
+// not followed, and the directories skip returns (those git never enters, codexIgnore; nil skips none)
+// are not read. It reads each directory codexScanBatch entries at a time, checks ctx before each batch and
 // fails past codexScanMax entries in all, so a job that left millions of entries in one directory costs
 // the wrapper neither its memory nor time past the commit deadline.
-func nestedGitDir(ctx context.Context, work string) (string, error) {
-	// A directory still to read: its name and its parent's, nil being work (names, not whole paths, so
-	// the pending ones cost at most a name each).
-	type dir struct {
-		parent *dir
-		name   string
-	}
-	var rel func(d *dir) string
-	rel = func(d *dir) string {
-		if d == nil {
-			return ""
-		}
-		return path.Join(rel(d.parent), d.name)
-	}
+func nestedGitDir(ctx context.Context, work string, skip func([]string) (map[string]bool, error)) (string, error) {
 	visited := 0
-	pending := []*dir{nil} // depth first
-	// read reads directory d: the nested .git it holds, if any; its subdirectories go to pending.
-	read := func(d *dir) (string, error) {
-		f, err := os.Open(filepath.Join(work, filepath.FromSlash(rel(d))))
+	// read reads directory d (relative to work, "" = work): the nested .git it holds, if any; its
+	// subdirectories are added to below.
+	read := func(d string, below *[]string) (string, error) {
+		f, err := os.Open(filepath.Join(work, filepath.FromSlash(d)))
 		if err != nil {
 			return "", err
 		}
@@ -268,11 +270,11 @@ func nestedGitDir(ctx context.Context, work string) (string, error) {
 					return "", fmt.Errorf("over the limit of %d entries", codexScanMax)
 				}
 				switch {
-				case e.Name() == ".git" && d == nil: // work/.git itself
+				case e.Name() == ".git" && d == "": // work/.git itself
 				case e.Name() == ".git":
-					return path.Join(rel(d), e.Name()), nil
+					return path.Join(d, e.Name()), nil
 				case e.IsDir(): // a link to a directory is not one
-					pending = append(pending, &dir{parent: d, name: e.Name()})
+					*below = append(*below, path.Join(d, e.Name()))
 				}
 			}
 			if errors.Is(err, io.EOF) {
@@ -282,12 +284,22 @@ func nestedGitDir(ctx context.Context, work string) (string, error) {
 			}
 		}
 	}
-	for len(pending) > 0 {
-		d := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if found, err := read(d); err != nil || found != "" {
-			return found, err
+	// Level by level: skip is asked once about all the directories of a level.
+	for level := []string{""}; len(level) > 0; {
+		var below []string
+		for _, d := range level {
+			if found, err := read(d, &below); err != nil || found != "" {
+				return found, err
+			}
 		}
+		if skip != nil && len(below) > 0 {
+			skipped, err := skip(below)
+			if err != nil {
+				return "", err
+			}
+			below = slices.DeleteFunc(below, func(d string) bool { return skipped[d] })
+		}
+		level = below
 	}
 	return "", nil
 }

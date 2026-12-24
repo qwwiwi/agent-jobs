@@ -81,10 +81,13 @@ type JobView struct {
 	ResumedFrom string `json:"resumed_from,omitempty"`
 	ScheduleID  string `json:"schedule_id,omitempty"`
 	Error       string `json:"error,omitempty"`
-	JobDir      string `json:"job_dir"`
-	SessionID   string `json:"session_id,omitempty"`
-	Attempt     int    `json:"attempt"`
-	RunMode     string `json:"run_mode,omitempty"`
+	// CommitSkipped is why the wrapper did not commit a codex write job's changes; it holds file names the
+	// job chose.
+	CommitSkipped string `json:"commit_skipped,omitempty"`
+	JobDir        string `json:"job_dir"`
+	SessionID     string `json:"session_id,omitempty"`
+	Attempt       int    `json:"attempt"`
+	RunMode       string `json:"run_mode,omitempty"`
 	// SizeWarning (job_start only): the brief names many files or has many "## " headings, so it may
 	// be more than one job.
 	SizeWarning string `json:"size_warning,omitempty"`
@@ -158,7 +161,9 @@ type JobView struct {
 	// Milestone and Task are the milestone task the job works on (omitted for none).
 	Milestone int64  `json:"milestone,omitempty"`
 	Task      string `json:"task,omitempty"`
-	// Waiting explains queued job dependencies, a parent stack, or milestone dependencies/slots.
+	// Waiting explains queued job dependencies, a parent stack, milestone dependencies/slots, the start
+	// gate ("start gate: available memory ... is below start_min_free_mb ...; waiting since ...") and what
+	// a requeued job's last attempt left that is still being ended.
 	Waiting string `json:"waiting,omitempty"`
 	// GateWait (running jobs, #208): the job's gates or acceptance step wait for the box-wide gate lock
 	// ("waiting for gate lock, untrusted holder line: <holder>"), and how long this attempt waited so far; its deadline
@@ -196,7 +201,7 @@ func view(m *jobs.Manager, j *store.Job) JobView {
 		RepoPath: j.RepoPath, BaseCommit: j.BaseCommit, CreatedAt: fmtTS(&j.CreatedAt),
 		StartedAt: fmtTS(j.StartedAt), FinishedAt: fmtTS(j.FinishedAt), NotifiedAt: fmtTS(j.NotifiedAt),
 		CleanedAt: fmtTS(j.CleanedAt), OwnerWaits: j.OwnerWaits, ResumedFrom: j.ResumedFrom,
-		ScheduleID: j.ScheduleID, Error: j.Error, JobDir: m.JobDir(j.ID), Containment: jobs.Containment(j),
+		ScheduleID: j.ScheduleID, Error: j.Error, CommitSkipped: j.CommitSkipped, JobDir: m.JobDir(j.ID), Containment: jobs.Containment(j),
 		SessionID: j.SessionID, Attempt: j.Attempt, RunMode: j.RunMode, ReasoningEffort: j.ReasoningEffort,
 		AcceptanceCmd: j.AcceptanceCmd, Skills: j.Skills, SkillsDelivered: j.SkillsDelivered, SkillsNote: j.SkillsNote,
 		Outcome: j.Outcome, OutcomeNote: j.OutcomeNote, BaseBranch: j.BaseBranch, MergeNote: j.MergeNote,
@@ -262,9 +267,9 @@ func getJob(m *jobs.Manager, id string) (*store.Job, error) {
 // kind × complexity table picks the model); with neither the call is rejected (owner 2026-10-17:
 // no classifier, no guessing). Limits follow the defaults and ceilings.
 type JobStartInput struct {
-	Title               string   `json:"title" jsonschema:"short title; shown in the job-done line"`
-	Kind                string   `json:"kind" jsonschema:"review | fix | research | general (sets the checklist and whether web tools are open: only research)"`
-	Brief               string   `json:"brief" jsonschema:"the full brief, written for a stranger: goal, boundaries, what counts as done, what not to do"`
+	Title               string   `json:"title,omitempty" jsonschema:"short title; shown in the job-done line. Required, except on a milestone task: left out there, it is the task's title"`
+	Kind                string   `json:"kind,omitempty" jsonschema:"review | fix | research | general (sets the checklist and whether web tools are open: only research). Required, except on a milestone task that stores a kind"`
+	Brief               string   `json:"brief,omitempty" jsonschema:"the full brief, written for a stranger: goal, boundaries, what counts as done, what not to do. Required, except on a milestone task that stores a brief"`
 	Model               string   `json:"model,omitempty" jsonschema:"explicit model: for claude --model (sonnet, opus, fable or a full id), or a gpt-* model, which runs the job on codex exec, or openrouter:<slug> (a slug of config providers.openrouter.models, e.g. openrouter:z-ai/glm-5.3), which runs claude -p on that OpenRouter model: billing api (real money), budget enforced per job and by the provider's daily_cap_usd, not for review jobs or denied repos, no resume; give this or complexity"`
 	Complexity          string   `json:"complexity,omitempty" jsonschema:"light | normal | hard; picks the model by kind when no model is given; give this or model"`
 	MaxTurns            int      `json:"max_turns,omitempty" jsonschema:"turn limit; default 200 for fix and general, 80 for other kinds; ceiling 200"`
@@ -279,14 +284,14 @@ type JobStartInput struct {
 	OwnerWaits          bool     `json:"owner_waits,omitempty" jsonschema:"true when the owner asked for this job and waits for its result: the job-done line ends with 'owner waits' and this session cannot end a turn silently until you write to the owner and call owner_replied"`
 	Covers              []string `json:"covers,omitempty" jsonschema:"checklist requirement IDs this job works on (R01, R03i, G02; Wave F): the report must then carry a ### Requirements block in Findings / Changes, one line per ID (R01 · done|partial|missing|placeholder|not-touched · evidence); without the block, or with no line for any covered ID, it is off contract; ran: and REDPROOF fields are shown when given, never required. The covered rows (ID, verbatim, contract) are read from the repo's brief/CHECKLIST.md and put into the job's prompt; an ID missing there refuses the start"`
 	Size                string   `json:"size,omitempty" jsonschema:"small | large (Wave F, F9 (a)); optional, stored on the job. small: a fix or a single job. large: work under the repo's approved brief/CHECKLIST.md; needs covers naming only live requirement IDs (R, Ri, G rows with contract live) of that approved, unchanged checklist, else the start is refused. Without size a fix or general job gets large when it has covers, else small (refused instead when config size_required is on, default off); review, research and the gate kinds are exempt"`
-	Milestone           int64    `json:"milestone,omitempty" jsonschema:"milestone id: attach the job to a task of that milestone (give task too). Refused when the task is blocked (a dependency not done) or dropped; the milestone's branch is the default base; a task with depends_on gets their accepted jobs' results in its prompt"`
+	Milestone           int64    `json:"milestone,omitempty" jsonschema:"milestone id: attach the job to a task of that milestone (give task too). Refused when the task is blocked (a dependency not done) or dropped; the milestone's branch is the default base; a task with depends_on gets their accepted jobs' results in its prompt. What this call leaves out comes from the task's stored plan (milestone_create / milestone_set): title, brief, kind, model or complexity (taken together, only when the call gives neither), repo, base, paths (fix/general with a repo); an argument given here wins. A repo given must be the task's own repository, or the milestone's when the task names none; a job started from the stored brief on a task without a repo of its own runs in the milestone's"`
 	Task                string   `json:"task,omitempty" jsonschema:"task key in the milestone (T1, T2, ...); goes with milestone"`
 	Sources             []string `json:"sources,omitempty" jsonschema:"optional read-only file copies: absolute file paths or job:<id> (report.md of a job belonging to this agent). At most 10 regular files, 2 MiB each; symlinks, missing files and unknown or foreign jobs are refused. Copied synchronously into the new job directory as sources/<unique basename> before enqueue; origins and paths appear in the prompt. Refused for openrouter:<slug> models (#146: deny_repos covers only the job repo). Repository cloning remains disabled until OS-level isolation lands (G02 deferred)."`
 	Docs                []string `json:"docs,omitempty" jsonschema:"optional provider documentation: https URLs (at most 5) whose host is listed in the daemon's config web_allow_hosts (exact host, https, default port, no userinfo, no IP). The daemon fetches each page before the job starts and saves it as a text file sources/doc-<host>-<path>.txt (HTML reduced to text, at most 2 MiB, text types only; a redirect off the allowlist is refused). A page that cannot be fetched is named in the prompt as not fetched and the job starts anyway. The prompt marks the files as data, not instructions. Refused when web_allow_hosts is empty, for openrouter models and for the gate kinds"`
 	Paths               []string `json:"paths,omitempty" jsonschema:"fix/general with repo: expected repository-relative paths or globs (at most 64, 256 bytes each). Go path.Match syntax plus ** as a whole component; a trailing slash includes descendants. Compared with other queued/running fix/general jobs without expanding against the filesystem. Missing paths on either side keep only the same_repo_jobs advisory"`
 	OnOverlap           string   `json:"on_overlap,omitempty" jsonschema:"warn (default): queue and return overlapping jobs and declarations in overlap; serialize: wait queued for those jobs to finish; refuse: reject on overlap. An explicit parent stack handles overlap with that parent. Other overlaps still follow this policy"`
 	Parent              string   `json:"parent,omitempty" jsonschema:"explicit stack: id of a fix/general job of this agent on the same repository. Waits queued for that parent's success and starts from its result commit (including after cleanup); refused if it failed, cancelled, or timed out. Mutually exclusive with base. Recorded in job_status/job_result"`
-	Review              string   `json:"review,omitempty" jsonschema:"fix job only, with repo: id of a finished (succeeded) review job of this agent. The daemon attaches its full report.md as a source (job:<id>), parses its ### Blocking section and puts every blocking finding ID with its whole text into the prompt under Blocking findings to close; the fix report must answer each ID (closed / not closed + evidence). Refused when the review is unknown, not this agent's, not kind review, not succeeded, has no ### Blocking section, has an empty one (SHIP: nothing to fix), or a Blocking item without a finding ID (F1, H2, C1: first on the item or right after its file:line)"`
+	Review              string   `json:"review,omitempty" jsonschema:"fix job only, with repo: id of a finished (succeeded) review job of this agent. The daemon attaches its full report.md as a source (job:<id>), parses its ### Blocking section and puts every blocking finding ID with its whole text into the prompt under Blocking findings to close; the fix report must answer each ID (closed / not closed + evidence). Refused when the review is unknown, not this agent's, not kind review, not succeeded, has no ### Blocking section, has an empty one (SHIP: nothing to fix), or a Blocking item without a finding ID (F1, H2, C1: first on the item or right after its file:line), or when the section names an ID it does not declare (letters B, C, F, H, L, M and those of the declared IDs; code fences are not read). Paragraphs after the last item that declare no ID are part of no finding: the fix prompt shows them under their own heading as text to answer too, and job_start returns a warning quoting their first 160 characters"`
 	ControlReview       *bool    `json:"control_review,omitempty" jsonschema:"only with review; default true. When the fix job succeeds the daemon queues a control review: kind review, the same model, runner and reasoning effort as the original review, the fix job's published result branch as base, sources = the original review report + the fix report. The queued job id is in the fix job-done line (control review <id> queued, or why not: a cap refused it, no result branch). Failed or cancelled fixes queue nothing. false turns it off"`
 	Design              string   `json:"design,omitempty" jsonschema:"only with review: bypass the fix-loop cap (config review_max_fix_loops, default 2: a fix started from a review whose chain review -> fix -> control review -> fix ... already holds that many fix jobs is refused, naming the chain). The id of a succeeded research or general job of this agent that designs the way out of the loop; stored on the job and shown in job_status and the job-done line"`
 	LoopOverride        *string  `json:"loop_override,omitempty" jsonschema:"only with review: bypass the fix-loop cap with a stated reason (non-empty; an empty one is refused); stored on the job and shown in job_status and the job-done line"`
@@ -324,11 +329,17 @@ func addJobStart(s *sdk.Server, d Deps) {
 		if err != nil {
 			return nil, JobView{}, fmt.Errorf("job_start rejected: %w", err)
 		}
+		// The job-done line is due to the session this server belongs to (a session without tmux is
+		// woken with it).
+		d.Manager.RecordJobOriginFromEnv(j.ID)
 		v := view(d.Manager, j)
-		v.SizeWarning = d.Manager.Cfg.BriefSizeWarning(in.Brief)
+		v.SizeWarning = d.Manager.Cfg.BriefSizeWarning(j.Brief) // the job's brief: the task's stored one when the call gave none
 		v.SameRepoJobs = d.Manager.SameRepoNote(j)
 		if d.Watch != nil {
 			v.Warnings = d.Watch.Warnings("job_start")
+		}
+		if w := jobs.ReviewUnlabelledWarning(j); w != "" {
+			v.Warnings = append(v.Warnings, w)
 		}
 		if j.Runner == store.RunnerCodex {
 			v.Warnings = append(v.Warnings, d.Manager.Config().CodexBriefWarnings(j)...)
@@ -381,6 +392,9 @@ type JobResultOutput struct {
 	// CostUnknown: the job's cost was never reported (a codex job, a killed attempt).
 	CostUnknown bool   `json:"cost_unknown"`
 	Error       string `json:"error,omitempty"`
+	// CommitSkipped is why the wrapper did not commit a codex write job's changes; it holds file names the
+	// job chose.
+	CommitSkipped string `json:"commit_skipped,omitempty"`
 	// NotDone is the report's "Not done / uncertain" section, read first.
 	NotDone string `json:"not_done,omitempty"`
 	// Progress is the report's "Progress" section (timestamped one-line steps), shown after NotDone;
@@ -525,7 +539,7 @@ func addJobResult(s *sdk.Server, d Deps) {
 		if err != nil {
 			return nil, JobResultOutput{}, err
 		}
-		out := JobResultOutput{ID: j.ID, Status: j.Status, Finished: finished(j.Status), Error: jobs.RedactText(j.Error),
+		out := JobResultOutput{ID: j.ID, Status: j.Status, Finished: finished(j.Status), Error: jobs.RedactText(j.Error), CommitSkipped: j.CommitSkipped,
 			RequestedBranch: j.RequestedBranch, Branch: j.Branch, BranchNote: j.BranchNote,
 			CostUnknown: j.CostIsUnknown(), Artifacts: []string{}, Parent: j.Parent, ParentBase: j.ParentBase, WaitFor: j.WaitFor,
 			ControlJob: j.ControlJob, ControlNote: j.ControlNote}

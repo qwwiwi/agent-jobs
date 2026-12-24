@@ -20,7 +20,8 @@ def summarize(rows, overhead_key=True):
         g["all"].append(r)
     out = {}
     for k, rs in g.items():
-        o = {"n": len(rs), "usd_med": med([r["usd"] for r in rs]), "usd_sum": round(sum(r["usd"] for r in rs), 1),
+        usd = [r["usd"] for r in rs if r["usd"] is not None]  # null: the task used a model without a price
+        o = {"n": len(rs), "usd_med": med(usd), "usd_sum": round(sum(usd), 1), "usd_unpriced_n": len(rs) - len(usd),
              "wall_med_min": med([r["wall_sec"] / 60 for r in rs]),
              "tok_med": {f: med([r[f] for r in rs]) for f in ("input", "cache_creation", "cache_read", "output")},
              "calls_med": med([r["calls"] for r in rs])}

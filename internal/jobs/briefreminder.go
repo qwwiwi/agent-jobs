@@ -57,10 +57,43 @@ func ParseUserPromptInput(r io.Reader) (UserPromptInput, error) {
 // notify-owner and check lines).
 const daemonPromptPrefix = "[jobs:"
 
+// The blocks Claude Code itself submits as a prompt when a hook or a background command ended.
+var notificationBlocks = [][2]string{
+	{"<task-notification>", "</task-notification>"},
+	{"<system-reminder>", "</system-reminder>"},
+}
+
+// NotificationPrompt reports whether prompt is one Claude Code submitted for itself and the user did
+// not type: the wake of a Stop hook (asyncRewake) and the end of a background command both reach the
+// UserPromptSubmit hook as a <task-notification> block, with <system-reminder> blocks after it and
+// nothing else. A text that has anything outside such blocks is the user's, whatever it mentions.
+func NotificationPrompt(prompt string) bool {
+	rest := strings.TrimSpace(prompt)
+	if !strings.HasPrefix(rest, notificationBlocks[0][0]) {
+		return false
+	}
+next:
+	for rest != "" {
+		for _, b := range notificationBlocks {
+			if !strings.HasPrefix(rest, b[0]) {
+				continue
+			}
+			end := strings.Index(rest, b[1])
+			if end < 0 {
+				return false
+			}
+			rest = strings.TrimSpace(rest[end+len(b[1]):])
+			continue next
+		}
+		return false
+	}
+	return true
+}
+
 // BriefReminder is the reminder line for the session in ("" for a session other than the bound one, when
-// no session is bound, for a daemon prompt, or when no checklist decision is pending).
+// no session is bound, for a daemon prompt, for a prompt the user did not type (NotificationPrompt), or when no checklist decision is pending).
 func (m *Manager) BriefReminder(in UserPromptInput) (string, error) {
-	if strings.HasPrefix(strings.TrimSpace(in.Prompt), daemonPromptPrefix) {
+	if strings.HasPrefix(strings.TrimSpace(in.Prompt), daemonPromptPrefix) || NotificationPrompt(in.Prompt) {
 		return "", nil
 	}
 	bound, err := m.StopHookHolds(in.SessionID)

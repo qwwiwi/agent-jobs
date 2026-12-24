@@ -30,6 +30,11 @@ import (
 
 // Manager runs the job lifecycle for one agent.
 type Manager struct {
+	// autoGate is what the gate command of the automatic starts said in this tick (autoStartGateStep).
+	autoGate autoGateResult
+	// autoStartLater are the automatic starts refused for now (a cap, the database), by milestone and
+	// task, with the reason: logged when it changes, not at every tick.
+	autoStartLater       map[string]string
 	Agent                string
 	StateDir             string
 	Cfg                  Config
@@ -105,6 +110,13 @@ type Manager struct {
 	// sourcesRetryAt holds, per job id, when clones that could not record their outcome are tried again
 	// (time.Time, sourcesRetryBackoff after the failure).
 	sourcesRetryAt sync.Map
+	// hostLoad (tests only) replaces the host values the start gate reads (startgate.go).
+	hostLoad func() HostLoad
+	// relaunched are the jobs this tick put back into the queue after a launch that never reached the
+	// model (launchretry.go): they start in a later tick, never in the one that requeued them.
+	relaunched map[string]bool
+	// pendingRequeuesDone: the requeues an earlier daemon died in were looked for (finishPendingRequeues).
+	pendingRequeuesDone bool
 	// beforeClaim (tests only) runs between a queued job's launch check and its claim.
 	beforeClaim func(*store.Job)
 	// beforeAdvisorLaunch (tests only) runs between an advisor call's reservation and its launch.
@@ -267,6 +279,9 @@ type StartRequest struct {
 	plannedSkills bool
 	// plannedSources is set when Sources are the task's planned ones (milestoneStart).
 	plannedSources bool
+	// autoStart is set by the daemon on an automatic start of a ready task (autostart.go): the ledger row
+	// written with the job. Never set from a request.
+	autoStart *store.AutoStartRef
 }
 
 // DefaultTurns is the turn limit a job of this kind starts with: the explicit one when given, else
@@ -509,10 +524,10 @@ func (m *Manager) insertQueued(j *store.Job) (bool, error) {
 		}
 		if !ok {
 			spent, _ := m.Store.ProviderSpendSince(m.Agent, store.ProviderOpenRouter, since)
-			return false, fmt.Errorf("openrouter daily cap reached: the openrouter jobs of agent %s in the last 24 hours spent or "+
+			return false, laterError{fmt.Errorf("openrouter daily cap reached: the openrouter jobs of agent %s in the last 24 hours spent or "+
 				"may still spend $%.2f (queued, running and stopped jobs count at their whole budget), this job's budget "+
 				"$%.2f would pass the cap $%.2f (providers.openrouter.daily_cap_usd); give a smaller max_budget_usd or wait",
-				m.Agent, spent, j.MaxBudgetUSD, capUSD)
+				m.Agent, spent, j.MaxBudgetUSD, capUSD)}
 		}
 		return true, nil
 	}
@@ -523,8 +538,8 @@ func (m *Manager) insertQueued(j *store.Job) (bool, error) {
 		}
 		if !ok {
 			n, _ := m.Store.CountCodexSince(m.Agent, j.CreatedAt.Add(-CodexCapWindow))
-			return false, fmt.Errorf("codex daily cap reached: %d codex jobs of agent %s in the last 24 hours, limit %d "+
-				"(config codex_jobs_per_day, per agent; 0 turns it off); start a claude job or wait", n, m.Agent, limit)
+			return false, laterError{fmt.Errorf("codex daily cap reached: %d codex jobs of agent %s in the last 24 hours, limit %d "+
+				"(config codex_jobs_per_day, per agent; 0 turns it off); start a claude job or wait", n, m.Agent, limit)}
 		}
 		return true, nil
 	}
@@ -553,6 +568,7 @@ func (m *Manager) CodexJobsToday() (string, error) {
 // newJob validates the request (the job_start rules: kind, limits, model, runner, codex rules,
 // repo and base) and returns the queued job row it would insert, with defaults applied.
 func (m *Manager) newJob(r StartRequest) (*store.Job, error) {
+	m.milestoneDefaults(&r)
 	if strings.TrimSpace(r.Title) == "" {
 		return nil, errors.New("title is required")
 	}
@@ -574,7 +590,7 @@ func (m *Manager) newJob(r StartRequest) (*store.Job, error) {
 	if err := m.milestoneStart(&r); err != nil {
 		return nil, err
 	}
-	reviewFindings, controlReview, err := m.resolveReview(&r)
+	reviewFindings, reviewUnlabelled, controlReview, err := m.resolveReview(&r)
 	if err != nil {
 		return nil, err
 	}
@@ -736,18 +752,23 @@ func (m *Manager) newJob(r StartRequest) (*store.Job, error) {
 		BaseBranch: branch, RequestedBranch: r.Branch, Covers: covers, CoverContract: cover, Gate: r.Gate, Size: size,
 		MilestoneID: r.Milestone, TaskKey: r.Task, SourceFiles: slices.Clone(r.Sources), Docs: slices.Clone(r.Docs),
 		Paths: r.Paths, OnOverlap: r.OnOverlap, Parent: r.Parent, Crew: crew,
-		Review: r.Review, ReviewBlocking: reviewFindings, ControlReview: controlReview, IdemKey: r.IdemKey,
+		Review: r.Review, ReviewBlocking: reviewFindings, ReviewUnlabelled: reviewUnlabelled, ControlReview: controlReview,
+		IdemKey:    r.IdemKey,
+		AutoStart:  r.autoStart,
 		LoopDesign: r.Design, LoopOverride: loopOverride(r.LoopOverride),
 	}
 	return j, nil
 }
 
 // Tick is one daemon pass: collect finished/timed-out jobs, retry scope stops and report redactions
-// that failed, fire the schedules due this minute, judge the checks (dead-man's switch), start queued
+// that failed, fire the schedules due this minute, judge the checks (dead-man's switch), queue the ready tasks of milestones with auto_start (autostart.go), start queued
 // ones (at most max_running running, default 2), send job-done lines, and clean up worktrees whose
 // notify is older than the cleanup delay; then, with the lifecycle lock released, deliver the checks' pending missed alerts.
 func (m *Manager) Tick() error {
 	m.RefreshDaemonConfig()
+	// The owner's gate command of the automatic starts runs here, before the lifecycle lock is taken: a
+	// slow command never holds up cancel or a manual tick.
+	m.autoStartGateStep()
 	// Sources are cloned outside the lifecycle lock (prefetchSources): in the background in the daemon,
 	// inline in a manual tick (none while a daemon runs: it clones them).
 	if m.daemonLockHeld {
@@ -787,6 +808,7 @@ func (m *Manager) tickLocked() error {
 		return err
 	}
 	defer unlock()
+	m.relaunched = nil // what an earlier tick put back may start in this one
 	if !m.daemonLockHeld {
 		unlockLauncher, err := m.lockLauncher()
 		if err != nil {
@@ -812,6 +834,11 @@ func (m *Manager) tickLocked() error {
 	}
 	if err := m.watchChecks(); err != nil {
 		errs = append(errs, fmt.Errorf("checks: %w", err))
+	}
+	// The ready tasks of the milestones with auto_start are queued first (autostart.go), so the launch
+	// below starts them in this same tick.
+	if err := m.autoStart(); err != nil {
+		errs = append(errs, fmt.Errorf("auto start: %w", err))
 	}
 	if err := m.launchQueued(); err != nil {
 		errs = append(errs, fmt.Errorf("launch: %w", err))
@@ -878,11 +905,15 @@ func (m *Manager) launchQueued() error {
 		return err
 	}
 	limit := m.Config().MaxRunningJobs()
+	var host *HostLoad // read once per tick, and only when a job is about to start
 	for _, j := range queued {
 		if err := refuseSources(j.Sources); err != nil {
 			// G02 is deferred: a stored job with sources never starts and nothing clones them.
 			m.cancelQueued(j, "cancelled before start: "+err.Error())
 			continue
+		}
+		if m.autoStartHolds(j) != "" {
+			continue // queued by the daemon itself, and auto-start is switched off: held until it is on again
 		}
 		if running >= limit {
 			return nil
@@ -919,6 +950,24 @@ func (m *Manager) launchQueued() error {
 		if needsDocs(j) && !m.docsFetched(j) {
 			continue // its docs are fetched outside the lifecycle lock (prefetchDocs); it starts once they are
 		}
+		if m.relaunched[j.ID] {
+			continue // put back by this tick after a launch that never reached the model: it starts in a later one
+		}
+		if j.Attempt > 0 && m.lifecycleHoldKind(j) != holdNone {
+			// What its last attempt left (a scope being stopped, a live group) is still being ended: it waits
+			// for that (JobWaiting says so) instead of being refused at launch.
+			continue
+		}
+		// The start gate (startgate.go): the host is short of memory or its run queue is long.
+		if m.Config().StartGateOn() || j.StartWait != "" {
+			if host == nil {
+				h := m.hostLoadNow()
+				host = &h
+			}
+			if m.startGateHolds(j, *host, running, m.Now()) {
+				continue
+			}
+		}
 		if m.beforeClaim != nil {
 			m.beforeClaim(j)
 		}
@@ -938,10 +987,13 @@ func (m *Manager) launchQueued() error {
 		j.Attempt++ // as Claim counted it
 		if err := m.launch(j, token); errors.Is(err, errScopeRetry) {
 			m.Log.Printf("job %s: %s", j.ID, RedactText(err.Error()))
-			if uerr := m.Store.Unclaim(j.ID, token); uerr != nil {
+			// With the start gate wait it had (the claim cleared it): it does not wait the bound again.
+			if uerr := m.Store.UnclaimWaiting(j.ID, token, j.StartWait, j.StartWaitSince); uerr != nil {
 				m.Log.Printf("job %s: requeue: %v", j.ID, uerr)
 			}
 			return nil // the next queued jobs would meet the same user manager
+		} else if errors.Is(err, errRunnerMissing) && m.lostAtLaunch(j, token, err) {
+			running-- // back in the queue (or failed after the last retry): it no longer occupies a slot
 		} else if err != nil {
 			m.Log.Printf("job %s refused to start: %s", j.ID, RedactText(err.Error()))
 			m.removeSkills(j)
@@ -1947,16 +1999,14 @@ func (m *Manager) collect() error {
 	if err != nil {
 		return err
 	}
+	m.finishPendingRequeues()
 	now := m.Now()
 	for _, j := range running {
 		if j.PID == 0 && !m.adopt(j, now) {
 			continue
 		}
 		dir := m.JobDir(j.ID)
-		dur := 0
-		if j.StartedAt != nil {
-			dur = int(now.Sub(*j.StartedAt).Seconds())
-		}
+		dur := attemptSeconds(j, now)
 		// Only the token-bound completion can end an attempt; files are diagnostic.
 		if code, ok := m.completedCode(j); ok {
 			m.collectExited(j, code, dur, now)
@@ -1995,6 +2045,11 @@ func (m *Manager) collect() error {
 					continue
 				}
 			}
+			if reason := launchNeverReached(res); reason != "" && survivors == "" {
+				// Killed at the deadline of its prepare phase: the runner never started.
+				m.finishLostLaunch(j, res, dur, reason+"; ended at the deadline of the prepare phase", now)
+				continue
+			}
 			if j.Runner != store.RunnerCodex {
 				m.writeStopReport(j, dir, stopTimeout, res.Turns)
 			}
@@ -2020,10 +2075,15 @@ func (m *Manager) collect() error {
 			// Nothing of the job may outlive the row: claude would spend on, write the worktree that
 			// cleanup removes, and race a resume in the same session.
 			msg := "wrapper died without trusted completion (see stderr.log)"
-			if note := m.endOrphanedGroup(j); note != "" {
+			note := m.endOrphanedGroup(j)
+			if note != "" {
 				msg += "; " + note
 			}
 			res, killed := m.killedResult(j)
+			if reason := launchNeverReached(res); reason != "" && note == "" {
+				m.finishLostLaunch(j, res, dur, reason, now) // its wrapper died in the prepare phase
+				continue
+			}
 			m.finish(j, store.StatusFailed, res, killed, dur, msg, now)
 		}
 	}
@@ -2041,6 +2101,14 @@ func (m *Manager) collectExited(j *store.Job, code, dur int, now time.Time) {
 	}
 	code = res.ExitCode
 	status, msg := m.verdict(j, code, res, dir)
+	if said := notLoggedIn(j, res); said != "" && status == store.StatusFailed {
+		m.finishNoLogin(j, res, dur, said, now)
+		return
+	}
+	if reason := launchNeverReached(res); reason != "" && status == store.StatusFailed {
+		m.finishLostLaunch(j, res, dur, reason, now)
+		return
+	}
 	// Written after the verdict: the stop report must never make the attempt count as reported.
 	turnLimit := turnLimitStop(j, res) && status == store.StatusFailed
 	if turnLimit {
@@ -2141,6 +2209,10 @@ func (m *Manager) finish(j *store.Job, status string, res StreamResult, killed b
 		if note := m.endAdvisorsHeld(j.ID); note != "" {
 			status, msg = advisorsNotEnded(status, msg, note)
 		}
+		// Before the row turns terminal, so that no job-done line is built without it.
+		if err := m.Store.SetCommitSkipped(j.ID, j.LaunchToken, res.CommitSkipped); err != nil {
+			return fmt.Errorf("record the skipped commit: %w", err)
+		}
 		return m.Store.FinishAttempt(j.ID, j.LaunchToken, status, res.Turns, res.CostUSD, unknown, estimate, dur, msg, now)
 	}); err != nil {
 		m.Log.Printf("job %s: finish %s: %v", j.ID, status, err)
@@ -2185,6 +2257,9 @@ func (m *Manager) noteSweep(id, note string) {
 // list-price estimate of its trusted token usage (#127; nil = none). The caller writes both with the
 // attempt's terminal status in one update (Store.FinishAttempt).
 func (m *Manager) attemptCost(j *store.Job, res StreamResult, killed bool) (bool, *float64) {
+	if res.uncharged {
+		return false, nil
+	}
 	// Codex reports no price: a codex attempt's cost is always unknown.
 	unknown := killed || j.Runner == store.RunnerCodex || (!res.Found && j.LaunchToken != "")
 	if IsOpenRouterJob(j) {
@@ -2248,7 +2323,12 @@ func (m *Manager) sweepEscaped(id string) string {
 		if g.KillError != "" {
 			why = g.KillError
 		}
-		left = append(left, fmt.Sprintf("pid %d %s (%s)", g.PID, RedactPrintable(g.Cmdline, 80), why))
+		// The job chose its command line, and this note goes into the job's error (see spellsNote).
+		cmd := RedactPrintable(g.Cmdline, 80)
+		if spellsNote(cmd) {
+			cmd = "[command line spells a note of agent-jobs, left out]"
+		}
+		left = append(left, fmt.Sprintf("pid %d %s (%s)", g.PID, cmd, why))
 	}
 	if len(left) > 0 {
 		notes = append(notes, "left running: "+strings.Join(left, ", ")+"; see doctor procs")
@@ -2372,10 +2452,7 @@ func (m *Manager) Cancel(id string) error {
 		m.settled(id)
 		return nil
 	}
-	dur := 0
-	if j.StartedAt != nil {
-		dur = int(now.Sub(*j.StartedAt).Seconds())
-	}
+	dur := attemptSeconds(j, now)
 	// Like a stop: a killed attempt's result event, if any, was written by the job, not by claude.
 	res, killed := m.killedResult(j)
 	msg := "cancelled"

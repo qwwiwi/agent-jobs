@@ -10,7 +10,7 @@ import (
 // The orchestrator prompt and the shipped skill state the daemon's fix-loop cap (v0.8.2 G04, G05) as
 // the code enforces it: config review_max_fix_loops with its default, and the two ways past it.
 func TestOrchestratorDocsStateFixLoopCap(t *testing.T) {
-	for _, name := range []string{"../../prompts/orchestrator.md", "../../skills/agent-jobs/SKILL.md"} {
+	for _, name := range []string{"../../assets/prompts/orchestrator.md", "../../skills/agent-jobs/SKILL.md"} {
 		b, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)

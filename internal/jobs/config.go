@@ -225,6 +225,32 @@ type Config struct {
 	// slots and one queue, and a gate outside a job uses $AGENT_JOBS_GATE_MAX_PARALLEL or the default:
 	// keep one value per box (a waiter with fewer slots at the head of the queue holds back the others).
 	GateMaxParallel int `json:"gate_max_parallel"`
+	// StartGate is the daemon's start gate (startgate.go): a queued job stays queued while the host has
+	// less available memory than StartMinFreeMB or a longer run queue than StartMaxLoadPerCore times its
+	// cores. Nil (absent) = on; false turns it off (env AGENT_JOBS_START_GATE wins).
+	StartGate *bool `json:"start_gate"`
+	// StartMinFreeMB is the available memory (MemAvailable, MB) below which no job starts.
+	// 0 = the default: the smaller of DefaultStartMinFreeMB (1024) and a quarter of the total memory.
+	StartMinFreeMB int `json:"start_min_free_mb"`
+	// StartMaxLoadPerCore is the 1-minute load average per core above which no job starts.
+	// 0 = DefaultStartMaxLoadPerCore (2); at most CeilingStartMaxLoadPerCore (64).
+	StartMaxLoadPerCore float64 `json:"start_max_load_per_core"`
+	// StartGateMaxWaitMinutes bounds the start gate's wait: a job that waited this long starts anyway
+	// once no job of this agent runs. 0 = DefaultStartGateMaxWaitMinutes (15); at most 1440.
+	StartGateMaxWaitMinutes int `json:"start_gate_max_wait_minutes"`
+	// AutoStart is the global switch of the daemon's automatic starts (autostart.go): the ready tasks of a
+	// milestone with auto_start on are started by the daemon. Nil (absent) = on; false turns them off for
+	// every milestone, whatever its own switch says.
+	AutoStart *bool `json:"auto_start"`
+	// AutoStartGateCmd is the owner's own gate of the automatic starts ("" = none): a shell command the
+	// daemon runs before the first automatic start of a tick, with a limit of 10 seconds. Exit 0 lets the
+	// starts through; anything else (a timeout too) holds them for the tick. It is read from this file
+	// only: no tool and no job can set it, and a change needs a daemon restart.
+	AutoStartGateCmd string `json:"auto_start_gate_cmd"`
+	// PrepareParallel is how many prepare steps (config prepare) run on the box at once, whatever their
+	// agents and repositories: the wrapper takes one of that many box slots before the step.
+	// 0 = DefaultPrepareParallel (1); at most CeilingPrepareParallel (8). Keep one value per box.
+	PrepareParallel int `json:"prepare_parallel"`
 	// ReviewMaxFixLoops caps the fix jobs on one review chain (review -> fix -> control review -> fix
 	// ...; v0.8.2 G04): a further fix started with review= is refused unless it carries design or
 	// loop_override. 0 = DefaultReviewMaxFixLoops (2); at most CeilingReviewMaxFixLoops (10).
@@ -411,6 +437,10 @@ func ValidateHTTPListen(listen string) error {
 	return nil
 }
 
+// AutoStartOn reports whether the daemon may start ready tasks by itself (auto_start, default true: the
+// milestone's own auto_start, off by default, is what turns it on for a milestone).
+func (c Config) AutoStartOn() bool { return c.AutoStart == nil || *c.AutoStart }
+
 // MaxRunningJobs returns how many jobs of the agent may run at once (max_running, default 2).
 func (c Config) MaxRunningJobs() int {
 	if c.MaxRunning == nil {
@@ -590,6 +620,9 @@ func parseConfig(stateDir string, b []byte) (Config, error) {
 			return c, fmt.Errorf("config.json: max_running must be an integer 1..%d, not null (omit the key for default %d)",
 				CeilingMaxRunningPerAgent, DefaultMaxRunningPerAgent)
 		}
+		if v, ok := raw["start_gate"]; ok && strings.TrimSpace(string(v)) == "null" {
+			return c, errors.New("config.json: start_gate must be true or false, not null (omit the key for default true)")
+		}
 		if v, ok := raw["auto_continue"]; ok && strings.TrimSpace(string(v)) == "null" {
 			return c, errors.New("config.json: auto_continue must be true or false, not null (omit the key for default true)")
 		}
@@ -695,6 +728,9 @@ func parseConfig(stateDir string, b []byte) (Config, error) {
 			DefaultAutoContinueFraction)
 	}
 	if err := c.validateAcceptance(); err != nil {
+		return c, err
+	}
+	if err := c.validateStartGate(); err != nil {
 		return c, err
 	}
 	if err := c.validateGate(); err != nil {

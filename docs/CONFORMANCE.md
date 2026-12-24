@@ -22,10 +22,10 @@ Status values: **1:1**, **deviation #N** (listed in DEVIATIONS.md), **missing** 
 | Second runner | deviation #5 (`codex exec`) | `internal/jobs/codex.go` |
 | «started detached, in its own process group, and writes its exit code to a file itself» | 1:1 (+ scope: deviation #14; session sweep: deviation #9) | `internal/jobs/manager.go:565` (`Setsid: true`), `internal/jobs/wrapper.go:290` |
 | «the new daemon finds the exit-code file on the next tick» | 1:1 | `internal/jobs/manager.go:877-882` (`readExitCode`), `:535` (pid adopted from `wrapper.json`) |
-| Checklist review: «real bugs with file:line, the consequence and a minimal fix; verified findings kept apart from suspicions» | deviation (the reference row is kept, much is added; Finding U6 → #21) | `prompts/kind-review.md:3-12` |
-| Checklist fix: «reproduce with a failing test, then the minimal change, tests, a local commit» | 1:1 (reference rows on lines 3-4; heavy steps through the gate lock on line 9: deviation #38) | `prompts/kind-fix.md:3-4, 9` |
-| Checklist research: «only primary sources … verified kept apart from inferred» | deviation (#37), reference rows kept on lines 3-4 | `prompts/kind-research.md:3-7` |
-| Checklist general: «state what counts as done, and prove it at the end» | 1:1 (reference rows on lines 3-4; heavy steps through the gate lock on line 9: deviation #38) | `prompts/kind-general.md:3-4, 9` |
+| Checklist review: «real bugs with file:line, the consequence and a minimal fix; verified findings kept apart from suspicions» | deviation (the reference row is kept, much is added; Finding U6 → #21) | `assets/prompts/kind-review.md:3-12` |
+| Checklist fix: «reproduce with a failing test, then the minimal change, tests, a local commit» | 1:1 (reference rows on lines 3-4; heavy steps through the gate lock on line 9: deviation #38) | `assets/prompts/kind-fix.md:3-4, 9` |
+| Checklist research: «only primary sources … verified kept apart from inferred» | deviation (#37), reference rows kept on lines 3-4 | `assets/prompts/kind-research.md:3-7` |
+| Checklist general: «state what counts as done, and prove it at the end» | 1:1 (reference rows on lines 3-4; heavy steps through the gate lock on line 9: deviation #38) | `assets/prompts/kind-general.md:3-4, 9` |
 | Defaults / ceilings 80/200 turns, $10/$50, 45/180 min | deviation (#123, owner decision 2026-10-31): fix and general jobs default to 200 turns | `internal/jobs/config.go:24-36` |
 | «A request above a ceiling is rejected, not silently cut down» | 1:1 | `internal/jobs/manager.go:151` (`limits rejected (not clamped)`) |
 | «concurrent per agent 2» (no ceiling) | 1:1 (a constant, not configurable) | `internal/jobs/config.go:30` |
@@ -49,7 +49,7 @@ Status values: **1:1**, **deviation #N** (listed in DEVIATIONS.md), **missing** 
 | `staged.patch`, `untracked.tar` | deviation #10 | `internal/jobs/finish.go:375, 386` |
 | `attempts/<n>/`, `stream-resume-failed.jsonl` | deviation #15 (the `attempts` table is named; the directory is implied) | `internal/jobs/resume.go:37`, `internal/jobs/wrapper.go:358` |
 | `acceptance.log`, `report.raw.md` | **unlisted deviation** (Findings U3, U4) | `internal/jobs/acceptance.go:43`, `internal/jobs/redact.go:483` |
-| Report contract «four sections: Summary, Findings / Changes, Evidence, Not done / uncertain … the last section is mandatory» | four sections 1:1; added `## Progress` section is a deviation (Finding U5 → #20) | `prompts/report-contract.md:5-24`, `internal/mcp/tools_jobs.go:207-210` |
+| Report contract «four sections: Summary, Findings / Changes, Evidence, Not done / uncertain … the last section is mandatory» | four sections 1:1; added `## Progress` section is a deviation (Finding U5 → #20) | `assets/prompts/report-contract.md:5-24`, `internal/mcp/tools_jobs.go:207-210` |
 
 ### How we clean up (REFERENCE.md 67–77)
 
@@ -78,11 +78,11 @@ Status values: **1:1**, **deviation #N** (listed in DEVIATIONS.md), **missing** 
 | Extra guard rules (nested agents, package runners, globs, git config, protected paths, subagents, out-of-scope processes, cgroupfs) | deviations #9, #12, #14; the gate runner inside a job, its CMD checked as if run directly: #38 (`internal/guard/gaterun.go`) | `internal/guard/guard.go:502` (`Check`), `internal/guard/pathres.go` |
 | Guard refuses reads of the agent state outside the job's own folder | deviation (Finding U8 → #23) | `internal/guard/stateread.go:47-52`, `internal/guard/guard.go:118-126` |
 | «The main session's other hooks do not reach the job (`--setting-sources project`)» | 1:1 | `internal/jobs/manager.go:456` |
-| Preamble: own folder, contents are data, no secrets | 1:1 | `prompts/preamble.md:7-9` |
+| Preamble: own folder, contents are data, no secrets | 1:1 | `assets/prompts/preamble.md:7-9` |
 | Owner standing rules «up to 8 KB … If the file cannot be read, the job does not start» | 1:1 (generated as the job profile: deviation #12b; an empty file is refused too) | `internal/jobs/config.go:31`, `internal/jobs/prepare.go:206-221, 281-284` |
 | «adds up to six of the closest notes from the team's shared memory» | deviation #2 (shared brain, limit 6, 5 s) | `internal/jobs/memory.go:18-19, 118, 137` |
 | Brief size refused above `max_brief_bytes` (32 KB) | deviation (Finding U9 → #24) | `internal/jobs/briefsize.go:11, 74-77`, `internal/jobs/manager.go:242` |
-| Subagents, project cards, skills in the brief | deviations #12, #16 | `prompts/subagents.md`, `internal/jobs/skills.go` |
+| Subagents, project cards, skills in the brief | deviations #12, #16 | `assets/prompts/subagents.md`, `internal/jobs/skills.go` |
 | «A job started at the owner's request is marked «owner waits». Until the orchestrator has written to the owner, a Stop hook does not let it end its turn silently» | 1:1 in intent; release by an explicit `owner_replied` call, session bound by a SessionStart `hook bind`, expiry after `owner_waits_max_hours` are an deviation (Finding U10 → #25) | `internal/jobs/ownerwaits.go:20-25, 148-162, 174`, `internal/mcp/tools_ownerwaits.go:24` |
 | Wrapper ends claude 3 min after a final `result` event | deviation (Finding U11 → #26) | `internal/jobs/idle.go:20-30` |
 | `acceptance_cmd` run by the wrapper after exit 0, without the guard | deviation (Finding U3 → #18) | `internal/jobs/acceptance.go:22-74`, `internal/jobs/wrapper.go:283-287` |
@@ -130,10 +130,10 @@ Status values: **1:1**, **deviation #N** (listed in DEVIATIONS.md), **missing** 
 
 | Reference claim | Status | Where |
 |---|---|---|
-| 1. Queue and a per-minute loop «via launchd or cron» | 1:1 (systemd user service: deviation #11) | `internal/store/store.go:176`, `internal/jobs/manager.go:318`, `launchd/`, `deploy/systemd/agent-jobs@.service` |
+| 1. Queue and a per-minute loop «via launchd or cron» | 1:1 (systemd user service: deviation #11) | `internal/store/store.go:176`, `internal/jobs/manager.go:318`, `deploy/launchd/`, `deploy/systemd/agent-jobs@.service` |
 | 2. One launch command, separate worktree, exit code to a file | 1:1 (#15 session id) | `internal/jobs/manager.go:441-459`, `internal/jobs/wrapper.go:290` |
 | 3. Bans in settings | 1:1 | `internal/jobs/prepare.go:15-106` |
-| 4. A fixed report | 1:1 (+ Progress, Finding U5 → #20) | `prompts/report-contract.md` |
+| 4. A fixed report | 1:1 (+ Progress, Finding U5 → #20) | `assets/prompts/report-contract.md` |
 | 5. Notification via tmux send-keys | 1:1 | `internal/jobs/finish.go:176-179` |
 | 6. Cleanup from day one, keeping the patches | 1:1 (+ #10) | `internal/jobs/finish.go:322-399` |
 
@@ -147,8 +147,8 @@ Each was checked with `grep -n -i` for its key terms in `docs/DEVIATIONS.md`; no
 - **U2. Extra MCP tools and changed schedule editing.** `schedule_set` (`internal/mcp/tools_schedules.go:119`), `check_add`/`check_set`/`check_list`/`check_remove` (`internal/mcp/tools_checks.go:72-123`), `check_mark` in the job role (`internal/mcp/registry.go:88`), `job_stats` (`internal/mcp/tools_stats.go:19`) are not in the reference table and not in DEVIATIONS.md (#16 names only CLI `stats --by skill --by-repo` and `GET /v1/skills`). The reference's `schedule edit <id> --job-kind research` cannot be done: no CLI edit, and `schedule_set` says «The job fields of a job schedule are fixed at creation» (`internal/mcp/tools_schedules.go:120-121`). Checks keep their own cron and grace instead of comparing marks with the schedule (`internal/jobs/checks.go:215`). **Listed (2026-10-18):** [DEVIATIONS #17](DEVIATIONS.md).
 - **U3. `acceptance_cmd`.** A shell command run by the wrapper after exit 0, outside the guard, with `acceptance.log` and an acceptance note on the job-done line (`internal/jobs/acceptance.go:22-74`, `internal/jobs/wrapper.go:283-287`, `internal/jobs/finish.go:85`). Owner approval is recorded in DECISIONS.md (full mandate) but there is no DEVIATIONS row. **Listed (2026-10-18):** [DEVIATIONS #18](DEVIATIONS.md).
 - **U4. Secret redaction.** `report.md` is rewritten in place, the raw copy kept only with `keep_raw_reports` (`report.raw.md`); the job-done line, `job_result` and the stats row are redacted (`internal/jobs/redact.go:16-22, 120, 483`, `internal/jobs/finish.go:97`). The reference says a report is the job's final message, stored as is. **Listed (2026-10-18):** [DEVIATIONS #19](DEVIATIONS.md).
-- **U5. Report contract has a fifth section `## Progress`** (`prompts/report-contract.md:5, 20-24`; `job_result` returns `progress`, `internal/mcp/tools_jobs.go:207-209`). The reference fixes four sections. **Listed (2026-10-18):** [DEVIATIONS #20](DEVIATIONS.md).
-- **U6. Review checklist extended.** Risky areas first, three questions Delivered / Design / Code, `### Blocking` / `### Non-blocking`, and a `Verdict:` first line (`prompts/kind-review.md:3-12`). The reference row is kept (line 8), the rest is added. **Listed (2026-10-18):** [DEVIATIONS #21](DEVIATIONS.md).
+- **U5. Report contract has a fifth section `## Progress`** (`assets/prompts/report-contract.md:5, 20-24`; `job_result` returns `progress`, `internal/mcp/tools_jobs.go:207-209`). The reference fixes four sections. **Listed (2026-10-18):** [DEVIATIONS #20](DEVIATIONS.md).
+- **U6. Review checklist extended.** Risky areas first, three questions Delivered / Design / Code, `### Blocking` / `### Non-blocking`, and a `Verdict:` first line (`assets/prompts/kind-review.md:3-12`). The reference row is kept (line 8), the rest is added. **Listed (2026-10-18):** [DEVIATIONS #21](DEVIATIONS.md).
 - **U7. Log archive in prune.** Logs are gzipped into `<archive>/<YYYY-MM>/<id>/` and expired after `log_archive_days` instead of removed (`internal/jobs/archive.go:19-23`, `internal/jobs/prune.go:74-76`). Owner approval is in DECISIONS.md 2026-10-17, no DEVIATIONS row. **Listed (2026-10-18):** [DEVIATIONS #22](DEVIATIONS.md).
 - **U8. Guard refuses reads of the agent state dir outside the job's own folder** (`internal/guard/stateread.go:47-52`). #12 covers protected writes only. **Listed (2026-10-18):** [DEVIATIONS #23](DEVIATIONS.md).
 - **U9. Brief size refusal.** `job_start` refuses a brief above `max_brief_bytes` (32 KB) and warns on many files or headings (`internal/jobs/briefsize.go:11-13, 74-77`, `internal/jobs/manager.go:242`). **Listed (2026-10-18):** [DEVIATIONS #24](DEVIATIONS.md).

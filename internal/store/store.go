@@ -86,6 +86,9 @@ type Job struct {
 	CostUSD        float64
 	DurationSec    int
 	Error          string
+	// CommitSkipped is why the wrapper did not commit the changes of this attempt of a codex write job (""
+	// = it did, or there was nothing to commit). It holds names the job chose, so it is kept out of Error.
+	CommitSkipped string
 	// LaunchToken identifies the tick that claimed the job; only that launch may finish it.
 	LaunchToken string
 	// Complexity is the stated light|normal|hard (picks the model when none was given), empty when only a model was given.
@@ -166,6 +169,17 @@ type Job struct {
 	// its acceptance step, as the daemon read the job's gate-wait.json (capped at the job's timeout). The
 	// job's deadline moves by it, so a lock wait does not eat the job's wall clock. Reset at each launch.
 	GateWaitSec int64
+	// StartWait is why the daemon's start gate keeps the queued job from starting (low memory, a long run
+	// queue; "" = it does not), and StartWaitSince when that wait began: the gate's bounded wait counts
+	// from it, so it survives a daemon restart. Both are cleared when the job is claimed.
+	StartWait      string
+	StartWaitSince *time.Time
+	// PrepareDeadline is set while the attempt's wrapper waits for the prepare lock or runs the prepare
+	// step: until then the attempt's deadline is this one, not the job's own. PrepareSec is how long that
+	// phase took once it ended: the job's deadline moves by it, so a prepare step does not eat the job's
+	// timeout. Both are reset at each launch.
+	PrepareDeadline *time.Time
+	PrepareSec      int64
 	// Skills are the catalog skills selected for the job at job_start (E7), sorted by name.
 	Skills []string
 	// SkillsDelivered are the skills linked into the job's work dir for the current attempt (removed
@@ -228,6 +242,8 @@ type Job struct {
 	// ReviewBlocking are the blocking findings parsed from its report at start, each with its body.
 	Review         string
 	ReviewBlocking []BlockingFinding
+	// ReviewUnlabelled is the text of that report's Blocking section that has no finding ID ("" = none).
+	ReviewUnlabelled string
 	// ControlReview asks for a control review to be queued when this fix job succeeds (#197 item 7).
 	// ControlJob is the job queued, ControlNote why none was (a cap refused it, no result branch).
 	ControlReview bool
@@ -236,6 +252,10 @@ type Job struct {
 	// IdemKey is a deterministic creation key, unique among the jobs that have one ("" = none): a retry
 	// of the same creation finds the job it already made (GetByIdemKey, ErrIdemKeyExists).
 	IdemKey string
+	// AutoStart is set on a job the daemon starts by itself on a ready task (G03): its insert writes the
+	// ledger row in the same transaction (ErrAutoStartExists when the task is already taken). Not stored
+	// on the job row.
+	AutoStart *AutoStartRef
 	// LoopDesign and LoopOverride are the bypass of the fix-loop cap (v0.8.2 G05) a fix job started from
 	// a review was given: the id of a succeeded research or general job of this agent, and the stated
 	// reason. Either lets a fix past review_max_fix_loops; "" = not given.
@@ -303,6 +323,7 @@ type Attempt struct {
 	CostEstimateUSD *float64
 	DurationSec     int
 	Error           string
+	CommitSkipped   string // as Job.CommitSkipped, for this attempt
 	Context         string
 	SessionID       string
 	StartedAt       *time.Time
@@ -481,6 +502,20 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate db: owner pending: %w", err)
 	}
+	if _, err := db.Exec(hookSessionsSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate db: hook sessions: %w", err)
+	}
+	for _, alter := range hookSessionsMigrations {
+		if err := migrate(db, alter); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate db: hook sessions: %w", err)
+		}
+	}
+	if _, err := db.Exec(sessionDeliveriesSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate db: session deliveries: %w", err)
+	}
 	if _, err := db.Exec(sinkOutboxSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate db: notify sink outbox: %w", err)
@@ -571,6 +606,16 @@ func Open(path string) (*Store, error) {
 		if err := migrate(db, alter); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("migrate db: milestones: %w", err)
+		}
+	}
+	if _, err := db.Exec(autoStartSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate db: auto starts: %w", err)
+	}
+	for _, alter := range autoStartMigrations {
+		if err := migrate(db, alter); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate db: auto starts: %w", err)
 		}
 	}
 	if err := migrateSources(db); err != nil {
@@ -756,7 +801,14 @@ var migrations = []string{
 	`ALTER TABLE jobs ADD COLUMN loop_design TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE jobs ADD COLUMN loop_override TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE jobs ADD COLUMN docs TEXT NOT NULL DEFAULT '[]'`,
+	`ALTER TABLE jobs ADD COLUMN start_wait TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE jobs ADD COLUMN start_wait_since INTEGER`,
+	`ALTER TABLE jobs ADD COLUMN prepare_deadline INTEGER`,
+	`ALTER TABLE jobs ADD COLUMN prepare_sec INTEGER NOT NULL DEFAULT 0`,
 	uiNoteAlter,
+	`ALTER TABLE jobs ADD COLUMN review_unlabelled TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE jobs ADD COLUMN commit_skipped TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE attempts ADD COLUMN commit_skipped TEXT NOT NULL DEFAULT ''`,
 }
 
 // idemKeyIndex makes idem_key unique among the jobs that have one: a retried creation (the control review
@@ -897,7 +949,8 @@ const cols = `id, agent, title, kind, brief, repo_path, base_commit, status, mod
 	base_branch, merge_note, covers, cover_contract, gate_input, size, milestone_id, task_key, sources,
 	cost_estimate_usd, provider, source_files, requested_branch, branch, branch_note, paths, on_overlap, overlap, wait_for, parent, parent_base,
 	crew, review, review_blocking, control_review, control_job, control_note, idem_key, gate_wait_sec,
-	loop_design, loop_override, docs`
+	loop_design, loop_override, docs, review_unlabelled, commit_skipped,
+	start_wait, start_wait_since, prepare_deadline, prepare_sec`
 
 func ts(t *time.Time) any {
 	if t == nil {
@@ -984,7 +1037,8 @@ func insertArgs(j *Job) []any {
 		j.RequestedBranch, j.Branch, j.BranchNote,
 		sourceFilesJSON(j.Paths), j.OnOverlap, overlapJSON(j.Overlap), sourceFilesJSON(j.WaitFor), j.Parent, j.ParentBase,
 		crewJSON(j.Crew), j.Review, blockingJSON(j.ReviewBlocking), j.ControlReview, j.ControlJob, j.ControlNote, j.IdemKey,
-		j.GateWaitSec, j.LoopDesign, j.LoopOverride, sourceFilesJSON(j.Docs)}
+		j.GateWaitSec, j.LoopDesign, j.LoopOverride, sourceFilesJSON(j.Docs), j.ReviewUnlabelled, j.CommitSkipped,
+		j.StartWait, ts(j.StartWaitSince), ts(j.PrepareDeadline), j.PrepareSec}
 }
 
 // blockingJSON is the review_blocking column: "[]" for none.
@@ -1017,6 +1071,7 @@ func scanJob(r scanner) (*Job, error) {
 	var j Job
 	var created int64
 	var started, finished, notified, cleaned, accStarted, accExit, accDeadline, timedOut, outcomeAt sql.NullInt64
+	var startWaitSince, prepareDeadline sql.NullInt64
 	var skills, delivered, covers, coverContract, gate, sources, sourceFiles, paths, overlaps, waitFor, crew, reviewBlocking, docs string
 	var milestone sql.NullInt64
 	var estimate sql.NullFloat64
@@ -1033,10 +1088,12 @@ func scanJob(r scanner) (*Job, error) {
 		&j.RequestedBranch, &j.Branch, &j.BranchNote,
 		&paths, &j.OnOverlap, &overlaps, &waitFor, &j.Parent, &j.ParentBase, &crew,
 		&j.Review, &reviewBlocking, &j.ControlReview, &j.ControlJob, &j.ControlNote, &j.IdemKey,
-		&j.GateWaitSec, &j.LoopDesign, &j.LoopOverride, &docs)
+		&j.GateWaitSec, &j.LoopDesign, &j.LoopOverride, &docs, &j.ReviewUnlabelled, &j.CommitSkipped,
+		&j.StartWait, &startWaitSince, &prepareDeadline, &j.PrepareSec)
 	if err != nil {
 		return nil, err
 	}
+	j.StartWaitSince, j.PrepareDeadline = convTS(startWaitSince), convTS(prepareDeadline)
 	if err := json.Unmarshal([]byte(sourceFiles), &j.SourceFiles); err != nil {
 		return nil, fmt.Errorf("job %s: source_files: %w", j.ID, err)
 	}
@@ -1249,7 +1306,7 @@ func (s *Store) Claim(id, token string, now time.Time) error {
 
 // claimSQL moves a queued job to running (Claim, ClaimOnMilestone): launch token, started_at, id.
 const claimSQL = `UPDATE jobs SET status='running', pid=0, pgid=0, pgid_spawned=0, launch_token=?, started_at=?,
-	gate_wait_sec=0, attempt=attempt+1, redaction_pending=1, fallback_session='', wrapper_result='', wrapper_token='' WHERE id=? AND status='queued'` + jobDependenciesSQL
+	gate_wait_sec=0, start_wait='', start_wait_since=NULL, prepare_deadline=NULL, prepare_sec=0, attempt=attempt+1, redaction_pending=1, fallback_session='', wrapper_result='', wrapper_token='' WHERE id=? AND status='queued'` + jobDependenciesSQL
 
 // RedactionPending returns the ids of the jobs that are no longer queued or running and whose
 // report.md has not been redacted yet (the rewrite failed, or the daemon died before it), oldest first.
@@ -1314,6 +1371,32 @@ func (s *Store) SetWrapperResult(id, token, result string) error {
 // (#208), keeping the larger value; the job's deadline moves by it (ClaimTimeout).
 func (s *Store) RaiseGateWait(id, token string, sec int64) error {
 	return affected(s.db.Exec(`UPDATE jobs SET gate_wait_sec=MAX(gate_wait_sec, ?) WHERE id=? AND status='running'
+		AND launch_token=? AND launch_token!=''`, sec, id, token))
+}
+
+// SetStartWait records why the start gate keeps a queued job waiting and since when (SetStartWait with
+// an empty reason clears both). Only a queued row changes.
+func (s *Store) SetStartWait(id, reason string, since time.Time) error {
+	if reason == "" {
+		return affected(s.db.Exec(`UPDATE jobs SET start_wait='', start_wait_since=NULL WHERE id=? AND status='queued'`, id))
+	}
+	return affected(s.db.Exec(`UPDATE jobs SET start_wait=?, start_wait_since=? WHERE id=? AND status='queued'`,
+		reason, since.Unix(), id))
+}
+
+// SetPrepareStarted records, for the running launch with token, that its prepare phase (the wait for
+// the prepare lock, then the step) runs and must be over by deadline: until SetPrepareDone the attempt
+// times out at that deadline instead of the job's own. It fails (ErrImmutable) once the attempt was
+// claimed as timed out.
+func (s *Store) SetPrepareStarted(id, token string, deadline time.Time) error {
+	return affected(s.db.Exec(`UPDATE jobs SET prepare_deadline=? WHERE id=? AND status='running' AND launch_token=?
+		AND launch_token!='' AND timed_out_at IS NULL`, deadline.Unix(), id, token))
+}
+
+// SetPrepareDone records that the prepare phase of the running launch with token is over and took sec
+// seconds: the job's own deadline applies again, moved by sec.
+func (s *Store) SetPrepareDone(id, token string, sec int64) error {
+	return affected(s.db.Exec(`UPDATE jobs SET prepare_deadline=NULL, prepare_sec=MAX(?, 0) WHERE id=? AND status='running'
 		AND launch_token=? AND launch_token!=''`, sec, id, token))
 }
 
@@ -1436,15 +1519,15 @@ func requeueTx(q querier, id string, l ResumeLimits, context, brief string, admi
 	}
 	if _, err := q.ExecContext(ctx, `INSERT INTO attempts (job_id, n, mode, status, model, max_turns, max_budget_usd,
 		timeout_minutes, turns, cost_usd, cost_unknown, cost_estimate_usd, duration_sec, error, context, session_id, started_at,
-		finished_at, wrapper_result, branch, branch_note)
+		finished_at, wrapper_result, branch, branch_note, commit_skipped)
 		SELECT id, attempt, CASE run_mode WHEN '' THEN 'new' ELSE run_mode END, status, model, max_turns,
 		max_budget_usd, timeout_minutes, turns, cost_usd, cost_unknown, cost_estimate_usd, duration_sec, error, pending_context, session_id,
 		started_at, finished_at, CASE WHEN wrapper_token=launch_token AND launch_token!='' THEN wrapper_result ELSE '' END,
-		branch, branch_note FROM jobs WHERE id=? AND attempt > 0 AND started_at IS NOT NULL AND `+resumable, id); err != nil {
+		branch, branch_note, commit_skipped FROM jobs WHERE id=? AND attempt > 0 AND started_at IS NOT NULL AND `+resumable, id); err != nil {
 		return fmt.Errorf("archive attempt: %w", err)
 	}
 	query := `UPDATE jobs SET status='queued', pid=0, pgid=0, pgid_spawned=0, launch_token='', started_at=NULL, finished_at=NULL, notified_at=NULL,
-		merge_note='', branch='', branch_note='', cleaned_at=NULL, cleanup_skipped_at=NULL, turns=0, cost_usd=0, cost_unknown=0, cost_estimate_usd=NULL, duration_sec=0, dir_bytes=0, dir_tmp_bytes=0, dir_partial=0, error='',
+		merge_note='', branch='', branch_note='', cleaned_at=NULL, cleanup_skipped_at=NULL, turns=0, cost_usd=0, cost_unknown=0, cost_estimate_usd=NULL, duration_sec=0, dir_bytes=0, dir_tmp_bytes=0, dir_partial=0, error='', commit_skipped='',
 		acceptance_started_at=NULL,
 		acceptance_exit=NULL, acceptance_duration_sec=0, acceptance_deadline=NULL, acceptance_pgid=0, timed_out_at=NULL, max_turns=?, max_budget_usd=?,
 		timeout_minutes=?, pending_context=?, outcome='', outcome_note='', outcome_at=NULL`
@@ -1465,7 +1548,7 @@ func requeueTx(q querier, id string, l ResumeLimits, context, brief string, admi
 func (s *Store) Attempts(id string) ([]Attempt, error) {
 	rows, err := s.db.Query(`SELECT job_id, n, mode, status, model, max_turns, max_budget_usd, timeout_minutes,
 		turns, cost_usd, cost_unknown, cost_estimate_usd, duration_sec, error, context, session_id, started_at, finished_at,
-		branch, branch_note FROM attempts WHERE job_id=? ORDER BY n`, id)
+		branch, branch_note, commit_skipped FROM attempts WHERE job_id=? ORDER BY n`, id)
 	if err != nil {
 		return nil, fmt.Errorf("query attempts: %w", err)
 	}
@@ -1477,7 +1560,7 @@ func (s *Store) Attempts(id string) ([]Attempt, error) {
 		var estimate sql.NullFloat64
 		if err := rows.Scan(&a.JobID, &a.N, &a.Mode, &a.Status, &a.Model, &a.MaxTurns, &a.MaxBudgetUSD,
 			&a.TimeoutMinutes, &a.Turns, &a.CostUSD, &a.CostUnknown, &estimate, &a.DurationSec, &a.Error, &a.Context, &a.SessionID,
-			&started, &finished, &a.Branch, &a.BranchNote); err != nil {
+			&started, &finished, &a.Branch, &a.BranchNote, &a.CommitSkipped); err != nil {
 			return nil, fmt.Errorf("scan attempt: %w", err)
 		}
 		a.StartedAt, a.FinishedAt, a.CostEstimateUSD = convTS(started), convTS(finished), nullFloat(estimate)
@@ -1489,8 +1572,16 @@ func (s *Store) Attempts(id string) ([]Attempt, error) {
 // Unclaim puts a claimed job that was never spawned back into the queue (the launch that owns it found
 // no cgroup scope right now and retries next tick). The attempt Claim counted is taken back.
 func (s *Store) Unclaim(id, token string) error {
+	return s.UnclaimWaiting(id, token, "", nil)
+}
+
+// UnclaimWaiting is Unclaim for a job that had waited for the start gate before its claim: the claim
+// cleared that wait (startWait, since), and the job gets it back, so that it does not wait the whole
+// bound again.
+func (s *Store) UnclaimWaiting(id, token, startWait string, since *time.Time) error {
 	return affected(s.db.Exec(`UPDATE jobs SET status='queued', pid=0, pgid=0, pgid_spawned=0, launch_token='', started_at=NULL,
-		scope_unit='', attempt=MAX(attempt-1, 0) WHERE id=? AND status='running' AND launch_token=?`, id, token))
+		scope_unit='', attempt=MAX(attempt-1, 0), start_wait=?, start_wait_since=? WHERE id=? AND status='running' AND launch_token=?`,
+		startWait, ts(since), id, token))
 }
 
 // SetAcceptanceStarted records, for the running launch that owns the job, that its acceptance command
@@ -1523,14 +1614,17 @@ func (s *Store) SetAcceptanceResult(id, token string, exit, durationSec int) err
 }
 
 // ClaimTimeout decides, in one conditional update, that the running attempt under token has timed out
-// at now: past started_at + timeout_minutes and, when its acceptance command started, past the
-// recorded acceptance deadline. It returns false when the attempt has not timed out by the row as it
+// at now: past started_at + timeout_minutes (moved by its gate lock wait and its prepare phase; while the
+// prepare phase runs, past that phase's own deadline instead) and, when its acceptance command started,
+// past the recorded acceptance deadline. It returns false when the attempt has not timed out by the row as it
 // is now (the acceptance command started after the caller read the row) or is no longer running under
 // token. A claim already made stays (true again): the daemon may have died before finishing the row.
 func (s *Store) ClaimTimeout(id, token string, now time.Time) (bool, error) {
 	res, err := s.db.Exec(`UPDATE jobs SET timed_out_at=COALESCE(timed_out_at, ?) WHERE id=? AND status='running'
-		AND launch_token=? AND (timed_out_at IS NOT NULL OR (started_at IS NOT NULL AND ? > started_at + timeout_minutes*60 + gate_wait_sec
-		AND (acceptance_deadline IS NULL OR ? > acceptance_deadline)))`, now.Unix(), id, token, now.Unix(), now.Unix())
+		AND launch_token=? AND (timed_out_at IS NOT NULL OR (started_at IS NOT NULL AND
+		((prepare_deadline IS NOT NULL AND ? > prepare_deadline) OR
+		(prepare_deadline IS NULL AND ? > started_at + timeout_minutes*60 + gate_wait_sec + prepare_sec))
+		AND (acceptance_deadline IS NULL OR ? > acceptance_deadline)))`, now.Unix(), id, token, now.Unix(), now.Unix(), now.Unix())
 	if err != nil {
 		return false, err
 	}
@@ -1637,6 +1731,13 @@ func (s *Store) FinishAttempt(id, token, status string, turns int, cost float64,
 		args = append(args, token)
 	}
 	return affected(s.db.Exec(q, args...))
+}
+
+// SetCommitSkipped records why the changes of the attempt that is about to finish were not committed ("" =
+// no commit was skipped). It only writes to an attempt that has not ended (token as in FinishAttempt).
+func (s *Store) SetCommitSkipped(id, token, reason string) error {
+	live, args := uiNoteLive(token)
+	return affected(s.db.Exec(`UPDATE jobs SET commit_skipped=? WHERE id=? AND `+live, append([]any{reason, id}, args...)...))
 }
 
 // MarkCleanupSkipped records that the worktree cleanup was given up (its repository is gone): the

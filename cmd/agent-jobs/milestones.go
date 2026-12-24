@@ -102,6 +102,13 @@ func cmdMilestone(args []string) error {
 		}
 		fmt.Println()
 	}
+	if v.AutoStart {
+		if v.AutoStartHeld != "" {
+			fmt.Printf("auto-start: on, held: %s\n", v.AutoStartHeld)
+		} else {
+			fmt.Println("auto-start: on")
+		}
+	}
 	p := v.Progress
 	acc := ""
 	if v.ChecklistID != "" {
@@ -130,6 +137,14 @@ func cmdMilestone(args []string) error {
 	if err := w.Flush(); err != nil {
 		return err
 	}
+	for _, t := range v.Tasks {
+		if plan := taskPlan(t); plan != "" {
+			fmt.Printf("%s plan: %s\n", t.Key, plan)
+		}
+		if t.AutoStartError != "" {
+			fmt.Printf("%s auto-start refused: %s\n", t.Key, t.AutoStartError)
+		}
+	}
 	if len(v.Uncovered) > 0 {
 		fmt.Printf("uncovered: %s\n", strings.Join(v.Uncovered, ", "))
 	}
@@ -137,6 +152,22 @@ func cmdMilestone(args []string) error {
 		fmt.Printf("note: %s\n", v.Note)
 	}
 	return nil
+}
+
+// taskPlan renders a task's own plan (G03) on one line, "" when it stores none: the fields a job_start on
+// the task may leave out. The brief is named by its size; --json has its text.
+func taskPlan(t jobs.MilestoneTaskView) string {
+	var parts []string
+	for _, f := range []struct{ name, val string }{{"kind", t.Kind}, {"model", t.Model}, {"complexity", t.Complexity},
+		{"repo", t.Repo}, {"base", t.Base}, {"paths", strings.Join(t.Paths, ", ")}} {
+		if f.val != "" {
+			parts = append(parts, f.name+" "+f.val)
+		}
+	}
+	if t.Brief != "" {
+		parts = append(parts, fmt.Sprintf("brief %d bytes", len(t.Brief)))
+	}
+	return strings.Join(parts, " · ")
 }
 
 const milestoneEditUsage = "usage: agent-jobs milestone create --agent A --input F|- [--title T]\n" +
@@ -192,6 +223,9 @@ func cmdMilestoneEdit(op string, args []string, stdin io.Reader) error {
 		if err != nil {
 			return err
 		}
+		if in.AutoStart {
+			m.RecordMilestoneOriginFromEnv(v.ID)
+		}
 		return printJSON(v)
 	}
 	id, err := milestoneID(pos[0])
@@ -222,6 +256,9 @@ func cmdMilestoneEdit(op string, args []string, stdin io.Reader) error {
 	v, err := m.SetMilestone(ctx, in)
 	if err != nil {
 		return err
+	}
+	if in.AutoStart != nil && *in.AutoStart {
+		m.RecordMilestoneOriginFromEnv(v.ID)
 	}
 	return printJSON(v)
 }

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 )
 
 // The job profile is the owner-rules file of the reference («отдельный файл до 8 КБ, который

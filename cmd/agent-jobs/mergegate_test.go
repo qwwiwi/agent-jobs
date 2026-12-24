@@ -100,7 +100,7 @@ func TestHookMergeGate(t *testing.T) {
 		{"no repo", gate, bashEvent(t.TempDir(), "gh pr merge 5"), 0, ""},
 		{"no merge, wrong agent", []string{"merge-gate", "--agent", "nope"}, bashEvent(repo, "ls"), 0, ""},
 		{"merge, wrong agent", []string{"merge-gate", "--agent", "nope"}, bashEvent(repo, "gh pr merge 5"), 2, "cannot check the merge"},
-		{"merge, no agent", []string{"merge-gate"}, bashEvent(repo, "gh pr merge 5"), 2, "--agent is required"},
+		{"merge, no agent", []string{"merge-gate"}, bashEvent(repo, "gh pr merge 5"), 2, "no agent is named for this session"},
 		{"merge, positional", []string{"merge-gate", "--agent", "test", "x"}, bashEvent(repo, "gh pr merge 5"), 2, "misconfigured"},
 		{"bad json", gate, "{", 2, "unreadable hook input"},
 	} {

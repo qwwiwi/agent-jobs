@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	agentjobs "github.com/qwwiwi/agent-jobs"
+	agentjobs "github.com/qwwiwi/agent-jobs/assets"
 )
 
 const uiCheckUsage = `usage: agent-jobs ui-check <base-url> <path>... [--out dir] [--schemes auto|light|dark|light,dark]

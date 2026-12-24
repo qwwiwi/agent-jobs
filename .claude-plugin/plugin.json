@@ -1,0 +1,71 @@
+{
+  "name": "agent-jobs",
+  "version": "0.9.0",
+  "description": "Background jobs for Claude Code: long work runs as separate one-shot agents with their own git worktree, limits and a fixed report, and the session gets one line when a job ends.",
+  "author": {
+    "name": "Dashi Eshiev",
+    "url": "https://github.com/qwwiwi"
+  },
+  "homepage": "https://github.com/qwwiwi/agent-jobs",
+  "repository": "https://github.com/qwwiwi/agent-jobs",
+  "license": "MIT",
+  "keywords": [
+    "background-jobs",
+    "agents",
+    "orchestration",
+    "mcp",
+    "worktree"
+  ],
+  "userConfig": {
+    "hook_bind": {
+      "type": "boolean",
+      "title": "Bind sessions",
+      "description": "Record each session when it starts, so agent-jobs knows which sessions to serve. Off: the reminders and the owner-waits hold have no session to work in.",
+      "default": true
+    },
+    "hook_reminders": {
+      "type": "boolean",
+      "title": "Reminders before a prompt",
+      "description": "Before your prompt, remind the session of finished jobs that have no outcome yet and of a checklist that waits for a decision.",
+      "default": true
+    },
+    "hook_owner_waits": {
+      "type": "boolean",
+      "title": "Hold the turn while you wait for a job",
+      "description": "When a job you asked for has finished, do not let the session end its turn before it has told you the result.",
+      "default": true
+    },
+    "hook_wait": {
+      "type": "boolean",
+      "title": "Wake the session when a job ends",
+      "description": "After a turn that left a job running, wait in the background and wake the session with the job's result line when it ends. Off: the line is shown before your next prompt instead. Not used in a tmux session, where the line is typed into the pane.",
+      "default": true
+    },
+    "hook_merge_gate": {
+      "type": "boolean",
+      "title": "Merge gate",
+      "description": "Refuse gh pr merge in a repository with an approved checklist until release_check has passed on the commit being merged.",
+      "default": true
+    },
+    "hook_skills_picker": {
+      "type": "boolean",
+      "title": "Skills picker",
+      "description": "When a milestone or a job is started without a skills list, ask the session to choose the skills once.",
+      "default": true
+    },
+    "hook_bootstrap": {
+      "type": "boolean",
+      "title": "Fetch the agent-jobs program",
+      "description": "When a session starts, fetch the agent-jobs program in the background if it is missing or the plugin was updated.",
+      "default": true
+    }
+  },
+  "mcpServers": {
+    "agent-jobs": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/plugin-mcp.sh"
+      ]
+    }
+  }
+}

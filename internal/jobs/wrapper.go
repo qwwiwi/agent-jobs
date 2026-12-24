@@ -24,12 +24,15 @@ import (
 // ParseCodexStream reads from codex's JSON events).
 type StreamResult struct {
 	// Completion and provenance are written only by the wrapper into the token-bound DB record.
-	Completed          bool
-	ExitCode           int
-	IdleReason         string
-	SweepFailure       string
-	FallbackSession    string
-	Progressed         bool
+	Completed       bool
+	ExitCode        int
+	IdleReason      string
+	SweepFailure    string
+	FallbackSession string
+	Progressed      bool
+	// uncharged is set by the daemon for an attempt that never reached the model (launchretry.go): its
+	// cost is a known 0, whatever its missing result event would otherwise say.
+	uncharged          bool
 	Tokens             TokenUsage
 	TokensInvalid      bool
 	ReportPresent      bool
@@ -46,7 +49,13 @@ type StreamResult struct {
 	// job before its runner started ("" = passed or none).
 	Prepare        *PrepareResult `json:",omitempty"`
 	PrepareFailure string         `json:",omitempty"`
-	ReportText     string         `json:"-"` // last report from trusted assistant stdout
+	// NoLogin is what claude said when it ended without a login (loginRefusal; "" = it did not): the
+	// result text itself is not kept in the wrapper's record.
+	NoLogin string `json:",omitempty"`
+	// CommitSkipped is why the wrapper did not commit a codex write job's changes ("" = it did, there were
+	// none, or the commit was not the wrapper's to make).
+	CommitSkipped string `json:",omitempty"`
+	ReportText    string `json:"-"` // last report from trusted assistant stdout
 	// Results counts the `result` events read from the runner's stdout (claude prints one per query: a
 	// second one comes from a background task's notification waking the session for another turn, or is
 	// a line another process wrote into the pipe), for codex its terminal turn events (turn.completed,
@@ -399,7 +408,8 @@ func openWrapperStore(jobDir string) (*store.Store, string, error) {
 }
 
 func storeResult(st *store.Store, id, token string, res StreamResult) error {
-	res.Text = "" // reports stay out of the verdict record
+	res.NoLogin = loginRefusal(res) // read from the text before it is dropped
+	res.Text = ""                   // reports stay out of the verdict record
 	b, err := json.Marshal(res)
 	if err != nil {
 		return err
@@ -879,7 +889,9 @@ func RunWrapper(jobDir, token string, argv []string, opts WrapperOptions) int {
 		}
 	}
 	code, idleClosed, res := runClaude(jobDir, opts.prompt(), argv, opts.Runner, idle, stderrLog, runEnv, watch, observe)
-	if !idleClosed && opts.FallbackPrompt != "" && code != 0 && code < 128 && !res.Progressed && !res.Found {
+	// Not after exit 127: the runner binary was not found, and the fallback would not find it either (the
+	// daemon puts the job back into the queue, launchretry.go).
+	if !idleClosed && opts.FallbackPrompt != "" && code != 0 && code != 127 && code < 128 && !res.Progressed && !res.Found {
 		code, idleClosed, res = runFallback(jobDir, argv, opts, idle, stderrLog, code, res, record, runEnv)
 	}
 	if openRouter != nil {
@@ -909,9 +921,12 @@ func RunWrapper(jobDir, token string, argv []string, opts WrapperOptions) int {
 	if opts.Runner == store.RunnerCodex {
 		// A codex write job cannot commit inside its sandbox (codex_commit.go): its changes are committed
 		// here, once nothing of the job runs any more. Under danger-full-access the job commits itself.
-		if ca, err := codexArgvSandbox(argv); err == nil && ca.sandbox == CodexSandboxWrite && !sw.Incomplete() {
-			if line := commitCodexWork(jobDir, id); line != "" {
+		if ca, err := codexArgvSandbox(argv); err == nil && ca.sandbox == CodexSandboxWrite {
+			if sw.Incomplete() {
+				res.CommitSkipped = commitSkipField("processes of the job could not all be ended")
+			} else if line := commitCodexWork(jobDir, id); line != "" {
 				fmt.Fprintln(stderrLog, "run-wrapper:", line)
+				res.CommitSkipped = codexSkipReason(line)
 			}
 		}
 		res.CodexRepo = codexRepoJob(st, id, jobDir)

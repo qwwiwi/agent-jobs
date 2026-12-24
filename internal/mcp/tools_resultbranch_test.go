@@ -50,3 +50,21 @@ func TestJobStartResultBranchParameter(t *testing.T) {
 		}
 	}
 }
+
+// job_status and job_result give the reason of a skipped commit in a field of its own, not in the error.
+func TestCommitSkippedToolViews(t *testing.T) {
+	m := newManager(t)
+	cs := connect(t, mustServer(t, m))
+	const reason = "big.bin has 9 bytes, over the limit of 8 per file"
+	id := insertReportJob(t, m, 90, "## Summary\nok\n\n## Not done / uncertain\nnothing\n", func(j *store.Job) {
+		j.CommitSkipped = reason
+	})
+	var status JobView
+	call(t, cs, "job_status", map[string]any{"id": id}, &status)
+	var result JobResultOutput
+	call(t, cs, "job_result", map[string]any{"id": id}, &result)
+	if status.CommitSkipped != reason || status.Error != "" || result.CommitSkipped != reason || result.Error != "" ||
+		!strings.Contains(result.DoneLine, " · commit skipped: "+reason) {
+		t.Fatalf("status %q %q, result %q %q, line %q", status.CommitSkipped, status.Error, result.CommitSkipped, result.Error, result.DoneLine)
+	}
+}

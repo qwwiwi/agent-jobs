@@ -10,11 +10,15 @@ import (
 )
 
 // fakeClock is the daemon loop's clock in tests: Now moves only on advance, and every After call is
-// handed to the test (afters), which fires it when it wants.
+// handed to the test (afters), which fires it when it wants. Now is the loop's read alone (the test
+// reads with peek): the loop reads the clock right after a tick to record when it ran, so the first Now
+// after a tick (tickRan) reports on recorded that the loop holds that time and the test may move the clock.
 type fakeClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	afters chan fakeAfter
+	mu       sync.Mutex
+	now      time.Time
+	afters   chan fakeAfter
+	armed    bool // a tick ran and the loop has not read the clock since
+	recorded chan struct{}
 }
 
 type fakeAfter struct {
@@ -23,13 +27,32 @@ type fakeAfter struct {
 }
 
 func newFakeClock() *fakeClock {
-	return &fakeClock{now: time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC), afters: make(chan fakeAfter, 64)}
+	return &fakeClock{now: time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC), afters: make(chan fakeAfter, 64),
+		recorded: make(chan struct{}, 256)}
 }
 
 func (f *fakeClock) Now() time.Time {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.armed {
+		f.armed = false
+		f.recorded <- struct{}{}
+	}
 	return f.now
+}
+
+// peek is the test's own read of the clock: it never counts as the loop's read after a tick.
+func (f *fakeClock) peek() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now
+}
+
+// tickRan marks that the loop ran a tick; its next Now is the read that records the tick's time.
+func (f *fakeClock) tickRan() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.armed = true
 }
 
 func (f *fakeClock) After(d time.Duration) <-chan time.Time {
@@ -62,7 +85,10 @@ func startLoop(t *testing.T) *loopHarness {
 		ticks: make(chan bool, 256), cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(h.done)
-		daemonLoop(ctx, h.clk, h.minute, h.kicks, func(minute bool) { h.ticks <- minute })
+		daemonLoop(ctx, h.clk, h.minute, h.kicks, func(minute bool) {
+			h.clk.tickRan()
+			h.ticks <- minute
+		})
 	}()
 	t.Cleanup(h.stop)
 	if !h.nextTick(t) {
@@ -76,15 +102,22 @@ func (h *loopHarness) stop() {
 	<-h.done
 }
 
+// nextTick returns the next tick once the loop has recorded its time. A test that moved the clock
+// between the tick and that record would shift the debounce window the loop measures from the tick.
 func (h *loopHarness) nextTick(t *testing.T) bool {
 	t.Helper()
+	var m bool
 	select {
-	case m := <-h.ticks:
-		return m
+	case m = <-h.ticks:
 	case <-time.After(5 * time.Second):
 		t.Fatal("no tick")
 	}
-	return false
+	select {
+	case <-h.clk.recorded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop did not record the time of its tick")
+	}
+	return m
 }
 
 func (h *loopHarness) nextAfter(t *testing.T) fakeAfter {
@@ -161,7 +194,7 @@ func TestDaemonLoopKickBurstDebounced(t *testing.T) {
 		t.Fatalf("the burst scheduled %d more timer(s)", n)
 	}
 	h.clk.advance(time.Second)
-	a.c <- h.clk.Now()
+	a.c <- h.clk.peek()
 	if h.nextTick(t) {
 		t.Fatal("the trailing tick must be a kick tick")
 	}
@@ -184,7 +217,7 @@ func TestDaemonLoopKickDuringWindowTrails(t *testing.T) {
 	default:
 	}
 	h.clk.advance(kickDebounce)
-	a.c <- h.clk.Now()
+	a.c <- h.clk.peek()
 	if h.nextTick(t) {
 		t.Fatal("the trailing tick must be a kick tick")
 	}
@@ -194,18 +227,18 @@ func TestDaemonLoopKickDuringWindowTrails(t *testing.T) {
 func TestDaemonLoopMinuteTickRemains(t *testing.T) {
 	h := startLoop(t)
 	h.clk.advance(time.Minute)
-	h.minute <- h.clk.Now()
+	h.minute <- h.clk.peek()
 	if !h.nextTick(t) {
 		t.Fatal("the minute channel must run a minute tick")
 	}
 	h.kick(t) // inside the window of the minute tick
 	a := h.nextAfter(t)
 	h.clk.advance(time.Minute)
-	h.minute <- h.clk.Now()
+	h.minute <- h.clk.peek()
 	if !h.nextTick(t) {
 		t.Fatal("the minute channel must run a minute tick")
 	}
-	a.c <- h.clk.Now() // the pending kick's timer fires after the minute tick ran
+	a.c <- h.clk.peek() // the pending kick's timer fires after the minute tick ran
 	if minute, kick := h.stopAndCount(); minute != 0 || kick != 0 {
 		t.Fatalf("the minute tick did not absorb the pending kick: minute %d, kick %d", minute, kick)
 	}

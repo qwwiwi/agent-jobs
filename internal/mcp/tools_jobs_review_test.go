@@ -105,3 +105,35 @@ func TestJobStartFixLoopBypass(t *testing.T) {
 		t.Fatalf("blank loop_override: %s", msg)
 	}
 }
+
+// job_start warns when the review's Blocking section holds text with no ID, quoting its first 160
+// characters; a review without such text gets no warning.
+func TestJobStartWarnsOfReviewTextWithoutID(t *testing.T) {
+	m := newManager(t)
+	cs := connect(t, mustServer(t, m))
+	repo := overlapRepo(t)
+	var plain, extra map[string]any
+	call(t, cs, "job_start", startArgs(func(a map[string]any) { a["kind"], a["repo"], a["title"] = "review", repo, "plain" }), &plain)
+	call(t, cs, "job_start", startArgs(func(a map[string]any) { a["kind"], a["repo"], a["title"] = "review", repo, "extra" }), &extra)
+	quoted := "The importer drops rows. " + strings.Repeat("a", 135)
+	endReview(t, m, plain["id"].(string), blockingReport)
+	endReview(t, m, extra["id"].(string), strings.Replace(blockingReport, "\n### Non-blocking", "\n"+quoted+"ZZZ\n\n### Non-blocking", 1))
+	warnings := func(review map[string]any) string {
+		t.Helper()
+		var fix map[string]any
+		call(t, cs, "job_start", startArgs(func(a map[string]any) { a["kind"], a["repo"], a["review"] = "fix", repo, review["id"] }), &fix)
+		list, _ := fix["warnings"].([]any)
+		var out []string
+		for _, w := range list {
+			out = append(out, w.(string))
+		}
+		return strings.Join(out, "\n")
+	}
+	got := warnings(extra)
+	if !strings.Contains(got, "no finding ID") || !strings.Contains(got, quoted) || strings.Contains(got, "ZZZ") {
+		t.Fatalf("warning: %q", got)
+	}
+	if got := warnings(plain); strings.Contains(got, "no finding ID") {
+		t.Fatalf("a review without such text warned: %q", got)
+	}
+}

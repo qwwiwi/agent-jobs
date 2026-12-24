@@ -77,6 +77,7 @@ const doneLinePrefix = "[jobs:job-done] job "
 // within the walk's bounds, says how big it is; a resumed attempt
 // says «resumed» with its attempt number (and «fresh session» when the session could not be resumed).
 // A coder job that ended fast with no commits over its base carries suspiciousNote (#132).
+// A job whose claude had no login says so with what to do (NotLoggedInNote).
 // An owner-waits job ends the line with OwnerWaitsMarker.
 func DoneLine(j *store.Job, dirNote int64) string { return doneLine(j, dirNote, "", "", "") }
 
@@ -104,6 +105,9 @@ func doneLine(j *store.Job, dirNote int64, cost, suspicious, uiNote string) stri
 	if strings.Contains(j.Error, ReviewChangedWarning) {
 		line += " · " + ReviewChangedWarning
 	}
+	if strings.Contains(j.Error, NotLoggedInNote) {
+		line += " · " + NotLoggedInNote
+	}
 	if n := prepareNote(j); n != "" {
 		line += " · " + n
 	}
@@ -118,6 +122,9 @@ func doneLine(j *store.Job, dirNote int64, cost, suspicious, uiNote string) stri
 	}
 	if n := OffContractNote(j.Error); n != "" {
 		line += " · " + n
+	}
+	if j.CommitSkipped != "" {
+		line += " · " + commitSkippedMark + commitSkipField(j.CommitSkipped)
 	}
 	if why, ok := autoContinuedFrom(j.PendingContext); ok && j.Attempt > 1 {
 		line += fmt.Sprintf(" · auto-continued (attempt %d; %s", j.Attempt, why)
@@ -267,7 +274,12 @@ func (m *Manager) DoneLineFor(j *store.Job) string {
 	if j.Runner == store.RunnerCodex {
 		cost = m.codexDoneCost(j, cost) // a codex job's token usage rides on the cost field
 	}
-	return doneLine(j, m.Config().JobDirNoteBytes(), cost, m.suspiciousNote(j), m.uiEvidenceNote(j))
+	line := doneLine(j, m.Config().JobDirNoteBytes(), cost, m.suspiciousNote(j), m.uiEvidenceNote(j))
+	// A job on a task whose upstream stopped being done while it ran says so (autostart.go).
+	if note := m.upstreamNote(j); note != "" {
+		line += " · " + note
+	}
+	return line
 }
 
 // suspiciousFastEmpty is how fast a coder job may finish with no commits of its own before its
@@ -362,6 +374,10 @@ func (m *Manager) notifyPending() error {
 		for _, j := range jobs {
 			m.checkMerge(j)
 			m.Log.Printf("notify off (notify_tmux_target not configured), marked notified: %s", m.DoneLineFor(j))
+			// No tmux and no sink: a session without tmux fetches the line itself (sessiondelivery.go).
+			if err := m.sessionLinesDue("", []*store.Job{j}); err != nil {
+				return err
+			}
 			if j.OwnerWaits {
 				if err := m.Store.BeginOwnerPending(j.ID, store.OwnerNotifyOff, m.Now()); err != nil {
 					return err
@@ -472,6 +488,11 @@ func (m *Manager) deliverDone(target string, batch []*store.Job) (stalled bool, 
 		}
 		m.checkMerge(j)
 	}
+	// The line of each job is also due to the session that started it, when that session has no tmux
+	// pane (sessiondelivery.go). What tmux types below is not changed by it.
+	if err := m.sessionLinesDue(target, batch); err != nil {
+		return false, err
+	}
 	line := m.DoneLineFor(batch[0])
 	if len(batch) > 1 {
 		line = m.coalescedLine(batch)
@@ -551,6 +572,7 @@ func (m *Manager) deliverDone(target string, batch []*store.Job) (stalled bool, 
 	if err := m.Store.MarkNotifiedSinks(batchIDList(batch), m.Now(), mark, m.sinkDelivery(ref, sent, batch, false)); err != nil {
 		return false, err
 	}
+	m.sessionLinesTmux(batch)
 	for _, j := range batch {
 		m.forgetMergeNote(j.ID)
 	}

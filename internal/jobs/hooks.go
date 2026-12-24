@@ -190,9 +190,11 @@ type hookEmitRecord struct {
 // hookEmitState is the content of hook-emit.json: per bound session, its context epoch and the
 // last emission of each hook kind.
 type hookEmitState struct {
-	SessionID string                    `json:"session_id"`
-	Epoch     int64                     `json:"epoch"`
-	Kinds     map[string]hookEmitRecord `json:"kinds"`
+	SessionID string `json:"session_id"`
+	Epoch     int64  `json:"epoch"`
+	// EpochAt is the unix time the epoch started (0 in a state written before it was recorded).
+	EpochAt int64                     `json:"epoch_at,omitempty"`
+	Kinds   map[string]hookEmitRecord `json:"kinds"`
 }
 
 // hookStateTx is the emission state of one session held under the exclusive flock of hook-emit.json.lock.
@@ -214,9 +216,20 @@ var hookLockTries = 50
 var hookAfterEpochSave func()
 
 // lockHookState takes the lock (waiting at most half a second) and reads the state of sessionID; a state
-// of another session starts empty.
+// of another session starts empty. The state is hook-emit.json, or the session's own file when it was
+// recorded without tmux (hookEmitPath).
 func (m *Manager) lockHookState(sessionID string) (*hookStateTx, error) {
-	lock, err := os.OpenFile(filepath.Join(m.StateDir, hookEmitFile+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	return m.lockHookStateAt(m.hookEmitPath(sessionID), sessionID)
+}
+
+// lockHookStateAt is lockHookState on the state file at path.
+func (m *Manager) lockHookStateAt(path, sessionID string) (*hookStateTx, error) {
+	if dir := filepath.Dir(path); dir != m.StateDir {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("hook state: %w", err)
+		}
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("hook state lock: %w", err)
 	}
@@ -232,7 +245,7 @@ func (m *Manager) lockHookState(sessionID string) (*hookStateTx, error) {
 		_ = lock.Close()
 		return nil, fmt.Errorf("hook state lock: %w", err)
 	}
-	tx := &hookStateTx{lock: lock, path: filepath.Join(m.StateDir, hookEmitFile)}
+	tx := &hookStateTx{lock: lock, path: path}
 	b, err := os.ReadFile(tx.path)
 	switch {
 	case err == nil:
@@ -330,10 +343,23 @@ func (m *Manager) withHookState(sessionID string, fn func(*hookEmitState) bool) 
 // the old record is dropped from disk instead; an absent record means «emit», and stays that way until a
 // delivery is recorded. Only when even that fails is the error returned (the caller then forces the
 // block out of this process).
+//
+// In a session the plugin's hooks serve, a second start within hookDoubleStartWindow is the same
+// SessionStart event seen by a second hook (the plugin's and the one in settings.json run side by
+// side): it starts no further epoch, so the block the first hook printed is not printed again.
 func (m *Manager) StartHookEpoch(sessionID string) error {
+	now := m.Now().Unix()
 	err := m.withHookState(sessionID, func(st *hookEmitState) bool {
+		// The record is read under the state lock: a hook that waited for the lock while the other one
+		// recorded the session, started the epoch and printed must see that record.
+		if rec, rerr := m.Store.HookSessionRecord(sessionID); rerr == nil && rec != nil && st.EpochAt != 0 {
+			if age := time.Duration(now-st.EpochAt) * time.Second; age >= 0 && age < hookDoubleStartWindow {
+				return false
+			}
+		}
 		st.Epoch++
 		st.Kinds = nil
+		st.EpochAt = now
 		return true
 	})
 	if err == nil {
@@ -352,7 +378,7 @@ func (m *Manager) StartHookEpoch(sessionID string) error {
 	if ierr := m.writeHookInvalid(); ierr != nil {
 		m.logf("hook dedupe: invalidation token: %v", ierr)
 	}
-	if rerr := os.Remove(filepath.Join(m.StateDir, hookEmitFile)); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
+	if rerr := os.Remove(m.hookEmitPath(sessionID)); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
 		m.logf("hook dedupe: %v (dropped the old emission record instead)", err)
 		return nil
 	}
@@ -481,7 +507,7 @@ func (m *Manager) logf(format string, args ...any) {
 // for sessionID (the only case where an empty state must be written down). A file it cannot read counts
 // as «yes», so the locked path reports the error.
 func (m *Manager) hookRecordHasState(sessionID, kind string) bool {
-	b, err := os.ReadFile(filepath.Join(m.StateDir, hookEmitFile))
+	b, err := os.ReadFile(m.hookEmitPath(sessionID))
 	if errors.Is(err, os.ErrNotExist) {
 		return false
 	}

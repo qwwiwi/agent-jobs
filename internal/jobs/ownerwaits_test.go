@@ -264,6 +264,10 @@ func TestOwnerWaitsNotifyOffReason(t *testing.T) {
 	if out == nil || strings.Contains(out.Reason, "arrived") || !strings.Contains(out.Reason, "notify is off") {
 		t.Fatalf("notify-off reason: %+v", out)
 	}
+	// With the plugin's Stop hook the line does reach the session: the reason must not deny it.
+	if strings.Contains(out.Reason, "no job-done line arrives") || !strings.Contains(out.Reason, "plugin's Stop hook") {
+		t.Fatalf("notify-off reason is not true for a plugin session: %q", out.Reason)
+	}
 }
 
 // A job-done line whose delivery keeps failing holds the session at most owner_waits_max_hours:

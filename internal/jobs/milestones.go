@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/qwwiwi/agent-jobs/internal/checklist"
+	"github.com/qwwiwi/agent-jobs/internal/pathscope"
 	"github.com/qwwiwi/agent-jobs/internal/skills"
 	"github.com/qwwiwi/agent-jobs/internal/store"
 )
@@ -60,6 +61,15 @@ type MilestoneTaskInput struct {
 	Skills     *[]string          `json:"skills,omitempty" jsonschema:"the task's skills, planned once here for all its jobs: edits to a job's default skills in job_start's syntax (name or +name adds, -name removes; [] = the defaults); a job_start on the task without skills of its own gets them. Unknown or deprecated names are refused"`
 	// Sources (G02) are planned like covers: nil keeps the stored list, empty clears it.
 	Sources *[]string `json:"sources,omitempty" jsonschema:"currently DISABLED (G02 deferred, owner decision 2026-10-26: the text-parsing guard could still be bypassed; it returns with OS-level isolation): a non-empty list is refused, an empty or absent one changes nothing. When enabled: https git URLs a job on the task gets cloned read-only into its folder (sources/<name>) unless job_start gives its own"`
+	// The task's own plan of its job (G03): nil keeps the stored value, an empty one clears it. Each is
+	// checked by job_start's rules when it is planned (checkTaskPlan).
+	Brief      *string   `json:"brief,omitempty" jsonschema:"the task's own brief, written for a stranger as job_start's brief: a job_start on the task that gives no brief gets it (same size cap as job_start's brief); empty string clears it"`
+	Kind       *string   `json:"kind,omitempty" jsonschema:"review | fix | research | general: the kind of the task's job when job_start gives none; empty string clears it"`
+	Model      *string   `json:"model,omitempty" jsonschema:"explicit model of the task's job, by job_start's rules for model; used when job_start gives neither model nor complexity; empty string clears it"`
+	Complexity *string   `json:"complexity,omitempty" jsonschema:"light | normal | hard: picks the model of the task's job by its kind; used when job_start gives neither model nor complexity; empty string clears it"`
+	Repo       *string   `json:"repo,omitempty" jsonschema:"absolute path of the task's own git repository (stored as its main worktree), so one milestone can span several repositories; empty (the default) = the milestone's repo. A job_start on the task that names another repository is refused; one that names none runs in it"`
+	Base       *string   `json:"base,omitempty" jsonschema:"ref in the task's repository its job starts from when job_start gives no base; empty (the default) = the milestone's branch when it resolves there, else HEAD"`
+	Paths      *[]string `json:"paths,omitempty" jsonschema:"fix/general tasks: the repository-relative paths or globs the task's job declares for overlap admission, by job_start's rules for paths (at most 64); used when job_start gives none; [] clears them"`
 }
 
 // MilestoneCreate is milestone_create's input.
@@ -72,6 +82,7 @@ type MilestoneCreate struct {
 	Order       int                  `json:"order,omitempty" jsonschema:"position among the repo's milestones, lowest first; default 0"`
 	MaxParallel int                  `json:"max_parallel,omitempty" jsonschema:"at most this many of the milestone's jobs run at once (1 = one after another); leave it unset (the default) so the independent tasks fill every free job slot: the cap of the daemon (max_running) is the only limit"`
 	Tasks       []MilestoneTaskInput `json:"tasks" jsonschema:"the tasks, at least one"`
+	AutoStart   bool                 `json:"auto_start,omitempty" jsonschema:"default false. true: the daemon itself starts every ready task of this milestone that stores a brief, once, as its dependencies' outcomes are accepted (a task without a brief stays manual; a failed task or one in review is never started again). The job limits (max_running, max_parallel, the start gate) apply as to any job"`
 }
 
 // MilestoneSet is milestone_set's input: every field but id is optional; an empty field keeps its value.
@@ -86,6 +97,7 @@ type MilestoneSet struct {
 	CloseNote   string               `json:"close_note,omitempty" jsonschema:"one line, at most 300 characters"`
 	Tasks       []MilestoneTaskInput `json:"tasks,omitempty" jsonschema:"tasks to add or edit, by key (an edit of a dropped task brings it back)"`
 	Drop        []string             `json:"drop,omitempty" jsonschema:"keys of tasks to drop (never deleted)"`
+	AutoStart   *bool                `json:"auto_start,omitempty" jsonschema:"new value of the auto-start switch (see milestone_create): false stops the daemon's automatic starts on this milestone (running jobs go on; jobs the daemon queued that have not started are held until it is true again, cancel them with job_cancel), true turns them on and makes this session the one their job-done lines wake"`
 }
 
 // MilestoneJobView is one job of a task in the milestone tree.
@@ -124,6 +136,57 @@ type MilestoneTaskView struct {
 	Waiting string `json:"waiting,omitempty"`
 	// Sources are the git URLs planned for the task's jobs (G02).
 	Sources []string `json:"sources"`
+	// The task's own plan of its job (G03), omitted when not planned: a job_start on the task that leaves
+	// a field out gets it. Repo is the task's own repository ("" = the milestone's), Base its base ref
+	// ("" = the milestone's branch).
+	Brief      string   `json:"brief,omitempty"`
+	Kind       string   `json:"kind,omitempty"`
+	Model      string   `json:"model,omitempty"`
+	Complexity string   `json:"complexity,omitempty"`
+	Repo       string   `json:"repo,omitempty"`
+	Base       string   `json:"base,omitempty"`
+	Paths      []string `json:"paths"`
+	// AutoStartError is why the daemon's automatic start of the task was refused ("" when it was not, or
+	// the task's plan changed since: the daemon then tries again).
+	AutoStartError string `json:"auto_start_error,omitempty"`
+}
+
+// MaxPhaseLabelRunes bounds the label of a phase row: a status block pads its labels to one width.
+const MaxPhaseLabelRunes = 12
+
+// MilestonePhaseRow is one row of a status block (the phases block an agent prints above its jobs): one
+// per task that is not dropped, in task order. The percent follows the state alone, so the same tree
+// always gives the same rows.
+type MilestonePhaseRow struct {
+	Key string `json:"key"`
+	// Label is the task's key and the start of its title, at most MaxPhaseLabelRunes characters.
+	Label string `json:"label"`
+	// Percent is 0 for ready, blocked and failed, 50 for running, 80 for review, 100 for done.
+	Percent int `json:"percent"`
+	// State is the task's derived status.
+	State string `json:"state"`
+}
+
+// phasePercent is the percent of a phase row in state.
+func phasePercent(state string) int {
+	switch state {
+	case TaskRunning:
+		return 50
+	case TaskReview:
+		return 80
+	case TaskDone:
+		return 100
+	}
+	return 0
+}
+
+// phaseLabel is a task's label in a status block: its key and as much of its title as fits.
+func phaseLabel(key, title string) string {
+	r := []rune(key + " " + title)
+	if len(r) > MaxPhaseLabelRunes {
+		r = r[:MaxPhaseLabelRunes]
+	}
+	return strings.TrimSpace(string(r))
 }
 
 // MilestoneProgress counts the done tasks (dropped ones left out) and, for a milestone tied to a
@@ -165,6 +228,13 @@ type MilestoneView struct {
 	Uncovered []string `json:"uncovered,omitempty"`
 	// Note says why the checklist part of the tree could not be read ("" when it was, or there is none).
 	Note string `json:"note,omitempty"`
+	// AutoStart is the milestone's stored auto-start switch (G03; false unless set).
+	AutoStart bool `json:"auto_start"`
+	// AutoStartHeld is why the daemon starts nothing on this milestone although its auto_start is on
+	// (the config switch is off, or the gate command said no at the last tick); "" when nothing holds it.
+	AutoStartHeld string `json:"auto_start_held,omitempty"`
+	// Phases are the rows of a status block, one per task that is not dropped (set with the tree).
+	Phases []MilestonePhaseRow `json:"phases,omitempty"`
 }
 
 // MilestonesView is milestone_list's output. Cursor is the next updated_since: the highest updated_at
@@ -327,6 +397,7 @@ func applyTasks(tasks []store.MilestoneTask, in []MilestoneTaskInput, drop []str
 		if ti.Skills != nil {
 			t.Skills = trimEdits(*ti.Skills)
 		}
+		mergeTaskPlan(t, ti)
 		touched[key] = true
 	}
 	for _, key := range drop {
@@ -369,6 +440,128 @@ func applyTasks(tasks []store.MilestoneTask, in []MilestoneTaskInput, drop []str
 		}
 	}
 	return all, changed, dropped, nil
+}
+
+// hasTaskPlan reports whether the input gives any field of the task's own plan (G03).
+func hasTaskPlan(ti MilestoneTaskInput) bool {
+	return ti.Brief != nil || ti.Kind != nil || ti.Model != nil || ti.Complexity != nil || ti.Repo != nil || ti.Base != nil ||
+		ti.Paths != nil
+}
+
+// mergeTaskPlan writes the plan fields the input gives into t (nil keeps the stored value, an empty one
+// clears it). The brief is stored as given, like a job's; a blank one is none. Paths keep their order
+// without repeats. The values are checked afterwards (checkTaskPlans); Repo is already resolved
+// (resolveTaskRepos).
+func mergeTaskPlan(t *store.MilestoneTask, ti MilestoneTaskInput) {
+	if ti.Brief != nil {
+		t.Brief = *ti.Brief
+		if strings.TrimSpace(t.Brief) == "" {
+			t.Brief = ""
+		}
+	}
+	for _, f := range []struct {
+		in  *string
+		out *string
+	}{{ti.Kind, &t.Kind}, {ti.Model, &t.Model}, {ti.Complexity, &t.Complexity}, {ti.Repo, &t.Repo}, {ti.Base, &t.Base}} {
+		if f.in != nil {
+			*f.out = strings.TrimSpace(*f.in)
+		}
+	}
+	if ti.Paths != nil {
+		t.Paths = nil
+		for _, p := range *ti.Paths {
+			if !slices.Contains(t.Paths, p) {
+				t.Paths = append(t.Paths, p)
+			}
+		}
+	}
+}
+
+// resolveTaskRepos returns the inputs with every task repo given resolved to the main worktree of its
+// repository, as a milestone's repo is stored: it must be an absolute path of an existing git repository.
+func resolveTaskRepos(in []MilestoneTaskInput) ([]MilestoneTaskInput, error) {
+	out := slices.Clone(in)
+	for i, ti := range out {
+		if ti.Repo == nil || strings.TrimSpace(*ti.Repo) == "" {
+			continue
+		}
+		_, main, err := milestoneRepo(strings.TrimSpace(*ti.Repo))
+		if err != nil {
+			return nil, fmt.Errorf("task %s: %w", Printable(strings.TrimSpace(ti.Key), 40), err)
+		}
+		out[i].Repo = &main
+	}
+	return out, nil
+}
+
+// PlanKinds are the kinds a task may plan: job_start's, without the gate kinds (the daemon starts those).
+var PlanKinds = []string{"review", "fix", "research", "general"}
+
+// checkTaskPlans checks the plan of every task whose input gives a plan field, as the edit leaves it
+// (all), by job_start's rules. A stored plan no input touches is not checked again: job_start does.
+func (m *Manager) checkTaskPlans(in []MilestoneTaskInput, all []store.MilestoneTask) error {
+	cfg := m.Config()
+	for _, ti := range in {
+		if !hasTaskPlan(ti) {
+			continue
+		}
+		key := strings.TrimSpace(ti.Key)
+		i := slices.IndexFunc(all, func(t store.MilestoneTask) bool { return t.Key == key })
+		if i < 0 {
+			continue
+		}
+		if err := checkTaskPlan(all[i], cfg); err != nil {
+			return fmt.Errorf("task %s: %w", key, err)
+		}
+	}
+	return nil
+}
+
+// checkTaskPlan checks one task's plan by the rules job_start applies to the same arguments: the brief's
+// size, the kind, the model, the complexity (with the kind, when both are planned), the base and the
+// paths (a fix/general declaration). What depends on the call (the repository of the paths, the
+// provider's allow-list, the skills budget) is left to job_start.
+func checkTaskPlan(t store.MilestoneTask, cfg Config) error {
+	if !utf8.ValidString(t.Brief) {
+		return errors.New("brief is not valid UTF-8")
+	}
+	if err := cfg.checkBriefSize(t.Brief); err != nil {
+		return err
+	}
+	if t.Kind != "" && !slices.Contains(PlanKinds, t.Kind) {
+		return fmt.Errorf("kind %q must be one of %s", Printable(t.Kind, 40), strings.Join(PlanKinds, "|"))
+	}
+	if t.Complexity != "" && !slices.Contains(Complexities, t.Complexity) {
+		return fmt.Errorf("complexity %q must be one of %s", Printable(t.Complexity, 40), strings.Join(Complexities, "|"))
+	}
+	if t.Model != "" {
+		if _, err := resolveModel(cfg.Models, t.Kind, t.Model, ""); err != nil {
+			return err
+		}
+	}
+	if t.Complexity != "" && t.Kind != "" {
+		if _, err := modelFor(cfg.Models, t.Kind, t.Complexity); err != nil {
+			return err
+		}
+	}
+	if _, err := oneLine("base", t.Base, 200, false); err != nil {
+		return err
+	}
+	if strings.HasPrefix(t.Base, "-") {
+		return fmt.Errorf("base %q is not a ref", Printable(t.Base, 40))
+	}
+	if len(t.Paths) > 64 {
+		return errors.New("paths: at most 64 declarations")
+	}
+	if len(t.Paths) > 0 && t.Kind != "" && !coderJob(t.Kind) {
+		return fmt.Errorf("paths require a fix/general task (its kind is %s)", t.Kind)
+	}
+	for _, p := range t.Paths {
+		if err := pathscope.Validate(p); err != nil {
+			return fmt.Errorf("paths: %w", err)
+		}
+	}
+	return nil
 }
 
 // MaxDependsWhyRunes bounds the reason of one depends_on edge.
@@ -657,14 +850,22 @@ func (m *Manager) CreateMilestone(ctx context.Context, in MilestoneCreate) (*Mil
 			live = []string{}
 		}
 	}
-	_, tasks, droppedEdges, err := applyTasks(nil, in.Tasks, nil, live)
+	inTasks, err := resolveTaskRepos(in.Tasks)
 	if err != nil {
+		return nil, err
+	}
+	_, tasks, droppedEdges, err := applyTasks(nil, inTasks, nil, live)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.checkTaskPlans(inTasks, tasks); err != nil {
 		return nil, err
 	}
 	if err := m.checkTaskSkills(in.Tasks); err != nil {
 		return nil, err
 	}
-	ms := &store.Milestone{Title: title, Goal: goal, Repo: repo, Branch: branch, ChecklistID: id, Order: in.Order}
+	ms := &store.Milestone{Title: title, Goal: goal, Repo: repo, Branch: branch, ChecklistID: id, Order: in.Order,
+		AutoStart: in.AutoStart}
 	if in.MaxParallel > 0 {
 		ms.MaxParallel = &in.MaxParallel
 	}
@@ -721,6 +922,10 @@ func (m *Manager) SetMilestone(ctx context.Context, in MilestoneSet) (*Milestone
 	if err := m.checkTaskSkills(in.Tasks); err != nil {
 		return nil, err
 	}
+	inTasks, err := resolveTaskRepos(in.Tasks)
+	if err != nil {
+		return nil, err
+	}
 	var live []string
 	if cur.ChecklistID != "" && len(in.Tasks) > 0 {
 		top, _, err := milestoneRepo(cur.Repo)
@@ -746,12 +951,18 @@ func (m *Manager) SetMilestone(ctx context.Context, in MilestoneSet) (*Milestone
 		all, changed := tasks, []store.MilestoneTask(nil)
 		if len(in.Tasks) > 0 || len(in.Drop) > 0 {
 			var err error
-			if all, changed, droppedEdges, err = applyTasks(tasks, in.Tasks, in.Drop, live); err != nil {
+			if all, changed, droppedEdges, err = applyTasks(tasks, inTasks, in.Drop, live); err != nil {
+				return nil, nil, err
+			}
+			if err := m.checkTaskPlans(inTasks, all); err != nil {
 				return nil, nil, err
 			}
 		}
 		resulting = all
 		next := *ms
+		if in.AutoStart != nil {
+			next.AutoStart = *in.AutoStart
+		}
 		if title != "" {
 			next.Title = title
 		}
@@ -861,6 +1072,7 @@ func milestoneView(ms *store.Milestone) MilestoneView {
 		ChecklistID: ms.ChecklistID,
 		Order:       ms.Order, Status: ms.Status, MaxParallel: ms.MaxParallel, CreatedAt: fmtMilestoneTS(&ms.CreatedAt),
 		UpdatedAt: fmtMilestoneTS(&ms.UpdatedAt), ClosedAt: fmtMilestoneTS(ms.ClosedAt), CloseNote: ms.CloseNote,
+		AutoStart: ms.AutoStart,
 	}
 }
 
@@ -906,9 +1118,15 @@ func (m *Manager) tree(ctx context.Context, ms *store.Milestone) (MilestoneView,
 	for _, t := range tasks {
 		tv := MilestoneTaskView{Key: t.Key, Title: t.Title, Status: st[t.Key], DependsOn: nonNilList(t.DependsOn),
 			DependsWhy: nonNilMap(t.DependsWhy), Covers: nonNilList(t.Covers), Skills: nonNilList(t.Skills), Jobs: byTask[t.Key], CreatedAt: fmtMilestoneTS(&t.CreatedAt),
-			UpdatedAt: fmtMilestoneTS(&t.UpdatedAt), Sources: nonNilList(t.Sources)}
+			UpdatedAt: fmtMilestoneTS(&t.UpdatedAt), Sources: nonNilList(t.Sources),
+			Brief: t.Brief, Kind: t.Kind, Model: t.Model, Complexity: t.Complexity, Repo: t.Repo, Base: t.Base,
+			Paths: nonNilList(t.Paths)}
 		if tv.Jobs == nil {
 			tv.Jobs = []MilestoneJobView{}
+		}
+		if !t.Dropped {
+			v.Phases = append(v.Phases, MilestonePhaseRow{Key: t.Key, Label: phaseLabel(t.Key, t.Title),
+				Percent: phasePercent(tv.Status), State: tv.Status})
 		}
 		if i := slices.IndexFunc(jobs, func(j *store.Job) bool { return j.TaskKey == t.Key && j.Status == store.StatusQueued }); i >= 0 {
 			tv.Waiting, _ = launchVerdict(jobs[i], ms, tasks, jobs)
@@ -929,6 +1147,9 @@ func (m *Manager) tree(ctx context.Context, ms *store.Milestone) (MilestoneView,
 				covered = append(covered, c)
 			}
 		}
+	}
+	if err := m.autoStartView(ctx, ms, tasks, jobs, &v); err != nil {
+		return v, err
 	}
 	v.Progress = p
 	if ms.ChecklistID == "" {
@@ -1078,9 +1299,63 @@ func (m *Manager) ListMilestones(ctx context.Context, r MilestoneListRequest) (*
 	return out, nil
 }
 
+// milestoneDefaults fills what a job_start on a task of a milestone left out from the task's stored plan
+// (G03), before the request is validated; an argument given always wins. The title is the task's; the
+// brief, the kind and the paths are the planned ones (paths only for a fix/general job with a repo, as
+// job_start takes them: a review of the task does not inherit them); model and complexity are one
+// choice, taken from the plan only when the call gives neither; the repo is the task's own, and for a job
+// started from the planned brief the milestone's when the task names none (a call with a brief of its
+// own and no repo stays without one, as before). It reports nothing: milestoneStart, which runs in its
+// old place, refuses a missing or closed milestone and an unknown or dropped task.
+func (m *Manager) milestoneDefaults(r *StartRequest) {
+	key := strings.TrimSpace(r.Task)
+	if r.Milestone <= 0 || key == "" || r.Gate != nil || r.ScheduleID != "" {
+		return
+	}
+	ctx := context.Background()
+	ms, err := m.Store.GetMilestone(ctx, r.Milestone)
+	if err != nil {
+		return
+	}
+	tasks, err := m.Store.MilestoneTasks(ctx, ms.ID)
+	if err != nil {
+		return
+	}
+	i := slices.IndexFunc(tasks, func(t store.MilestoneTask) bool { return t.Key == key })
+	if i < 0 || tasks[i].Dropped {
+		return
+	}
+	t := tasks[i]
+	if strings.TrimSpace(r.Title) == "" {
+		r.Title = t.Title
+	}
+	planned := false
+	if strings.TrimSpace(r.Brief) == "" && t.Brief != "" {
+		r.Brief, planned = t.Brief, true
+	}
+	if r.Kind == "" {
+		r.Kind = t.Kind
+	}
+	if strings.TrimSpace(r.Model) == "" && r.Complexity == "" {
+		r.Model, r.Complexity = t.Model, t.Complexity
+	}
+	if r.RepoPath == "" {
+		switch {
+		case t.Repo != "":
+			r.RepoPath = t.Repo
+		case planned:
+			r.RepoPath = ms.Repo
+		}
+	}
+	if r.Paths == nil && len(t.Paths) > 0 && coderJob(r.Kind) && r.RepoPath != "" {
+		r.Paths = slices.Clone(t.Paths)
+	}
+}
+
 // milestoneStart checks job_start on a task of a milestone and fills in the request: the milestone is
-// open, the task exists and is neither blocked nor dropped, a repo given is the milestone's, the
-// milestone's branch is the default base when it resolves in the repo, and the task's planned skills
+// open, the task exists and is neither blocked nor dropped, a repo given is the task's own or, when it
+// names none, the milestone's; the base left out is the task's own, else the milestone's branch when
+// it resolves in the repo; and the task's planned skills
 // are the job's skills edits when job_start gives none (nil: an empty list is the defaults, and a
 // skills: none brief line opts out of both).
 func (m *Manager) milestoneStart(r *StartRequest) error {
@@ -1129,7 +1404,12 @@ func (m *Manager) milestoneStart(r *StartRequest) error {
 		return fmt.Errorf("task %s of milestone %d is blocked: it waits for %s (a dependency is done once its job's outcome is accepted)",
 			r.Task, ms.ID, strings.Join(waiting, ", "))
 	}
-	if ms.Repo != "" && r.RepoPath != "" {
+	// One repository per task: its own when it names one, else the milestone's.
+	owner, want := fmt.Sprintf("milestone %d", ms.ID), ms.Repo
+	if tasks[idx].Repo != "" {
+		owner, want = fmt.Sprintf("task %s of milestone %d", r.Task, ms.ID), tasks[idx].Repo
+	}
+	if want != "" && r.RepoPath != "" {
 		abs, err := filepath.Abs(r.RepoPath)
 		if err != nil {
 			return fmt.Errorf("repo path: %w", err)
@@ -1138,11 +1418,19 @@ func (m *Manager) milestoneStart(r *StartRequest) error {
 		if err != nil {
 			return err
 		}
-		if !samePath(main, ms.Repo) {
-			return fmt.Errorf("repo %s is not the repository of milestone %d (%s)", main, ms.ID, ms.Repo)
+		if !samePath(main, want) {
+			return fmt.Errorf("repo %s is not the repository of %s (%s)", main, owner, want)
 		}
 	}
-	if ms.Branch != "" && r.Base == "" && r.RepoPath != "" {
+	// The base left out: the task's own (a stack on a parent starts from the parent's result instead),
+	// else the milestone's branch when it resolves in the repository, else job_start's default (HEAD).
+	switch {
+	case r.Base != "" || r.RepoPath == "":
+	case tasks[idx].Base != "":
+		if r.Parent == "" {
+			r.Base = tasks[idx].Base
+		}
+	case ms.Branch != "":
 		if _, err := git(r.RepoPath, "rev-parse", "--verify", "-q", "refs/heads/"+ms.Branch+"^{commit}"); err == nil {
 			r.Base = ms.Branch
 		}

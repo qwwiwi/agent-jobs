@@ -23,6 +23,9 @@ import (
 // the notify tmux pane with its cwd inside orchestrator_dir); with no session bound, or for any other
 // session, it allows. Records are kept per (job, attempt); one older than owner_waits_max_hours
 // (default 6) expires on its own and stays expired.
+//
+// The Claude Code plugin binds differently (pluginsession.go): its SessionStart hook records every
+// session by its session_id, with or without tmux, and the Stop hook holds each of those too.
 
 // OwnerWaitsMarker ends the job-done line of an owner-waits job.
 const OwnerWaitsMarker = "owner waits"
@@ -50,6 +53,9 @@ type hookInput struct {
 	SessionID      *string `json:"session_id"`
 	StopHookActive *bool   `json:"stop_hook_active"`
 	Cwd            *string `json:"cwd"`
+	// Source of a SessionStart event (startup, resume, clear, compact) and Reason of a SessionEnd event.
+	Source *string `json:"source"`
+	Reason *string `json:"reason"`
 	// ToolName and ToolInput are a PreToolUse event's (the merge hook).
 	ToolName  *string         `json:"tool_name"`
 	ToolInput json.RawMessage `json:"tool_input"`
@@ -109,6 +115,14 @@ type SessionStartInput struct {
 	SessionID string
 	// Cwd is the session's working directory; it must lie inside orchestrator_dir.
 	Cwd string
+	// Source is what started the session: startup, resume, clear or compact ("" when not given).
+	Source string
+	// ProjectDir is the session's project directory as Claude Code names it for the hook
+	// (CLAUDE_PROJECT_DIR), "" when not given: the plugin's hook records it instead of Cwd.
+	ProjectDir string
+	// HostPID is the process the plugin's hook was told hosts the session (AGENT_JOBS_HOST_PID), 0 when
+	// not given. It is recorded only when it is certain (sessionHostOf).
+	HostPID int
 }
 
 // ParseSessionStartInput reads the SessionStart-hook JSON of `hook bind`: a SessionStart event with a
@@ -127,7 +141,11 @@ func ParseSessionStartInput(r io.Reader) (SessionStartInput, error) {
 	if raw.Cwd == nil || *raw.Cwd == "" {
 		return SessionStartInput{}, errors.New("hook input: SessionStart event without cwd")
 	}
-	return SessionStartInput{SessionID: *raw.SessionID, Cwd: *raw.Cwd}, nil
+	in := SessionStartInput{SessionID: *raw.SessionID, Cwd: *raw.Cwd}
+	if raw.Source != nil {
+		in.Source = *raw.Source
+	}
+	return in, nil
 }
 
 // StopHookSkips reports whether the hook allows the stop without looking at the store: the session
@@ -143,7 +161,7 @@ func ownerPendingState(state string) string {
 	case store.OwnerDelivering:
 		return "its job-done line is being delivered or its delivery is retried"
 	case store.OwnerNotifyOff:
-		return "notify is off, so no job-done line arrives: check it with job_status"
+		return "notify is off, so no job-done line is typed in; the plugin's Stop hook may still deliver it: check it with job_status"
 	}
 	return "its job-done line arrived"
 }
@@ -184,6 +202,19 @@ func StopHookDecisionCapped(in StopHookInput, pending []*store.OwnerPending, max
 // refused bind keeps the old one. A process the orchestrator starts itself in that pane and
 // directory is inside its trust domain and is not told apart.
 func (m *Manager) BindHookSession(in SessionStartInput, pane string) error {
+	if err := m.checkTmuxBind(in, pane); err != nil {
+		return err
+	}
+	if err := m.Store.BindHookSession(in.SessionID, m.Now()); err != nil {
+		return err
+	}
+	m.startBoundEpoch(in.SessionID)
+	return nil
+}
+
+// checkTmuxBind is the provenance check of BindHookSession: nil when the session in pane with in.Cwd
+// may be bound as the tmux session.
+func (m *Manager) checkTmuxBind(in SessionStartInput, pane string) error {
 	if m.Config().NotifyTmuxTarget == "" {
 		return errors.New("bind refused: no notify_tmux_target configured (the Stop hook never blocks)")
 	}
@@ -203,17 +234,18 @@ func (m *Manager) BindHookSession(in SessionStartInput, pane string) error {
 	if err := checkInsideDir(in.Cwd, m.Config().OrchestratorDir); err != nil {
 		return fmt.Errorf("bind refused: %w", err)
 	}
-	if err := m.Store.BindHookSession(in.SessionID, m.Now()); err != nil {
-		return err
-	}
+	return nil
+}
+
+// startBoundEpoch starts the context epoch of a session that was just bound.
+func (m *Manager) startBoundEpoch(sessionID string) {
 	// SessionStart also fires after a compaction: a new context epoch, so the next reminder is a fresh
 	// snapshot. A state that cannot be written must not hide it: the old epoch and hash would suppress the
 	// block, so the next one is forced out (a duplicate later, never a loss).
-	if err := m.StartHookEpoch(in.SessionID); err != nil {
+	if err := m.StartHookEpoch(sessionID); err != nil {
 		m.forceHookSnapshot.Store(true)
 		m.logf("hook bind: %v", err)
 	}
-	return nil
 }
 
 // rePaneID is a tmux pane id (#{pane_id}).
@@ -256,13 +288,24 @@ func checkInsideDir(cwd, dir string) error {
 }
 
 // StopHookHolds reports whether the Stop hook may hold sessionID: it is the bound orchestrator
-// session. No bound session, or another one, is never held.
+// session (tmux), or an open session the plugin recorded without tmux (BindPluginSession). No bound
+// session, or another one, is never held.
 func (m *Manager) StopHookHolds(sessionID string) (bool, error) {
 	bound, _, err := m.Store.HookSession()
 	if err != nil {
 		return false, err
 	}
-	return bound != "" && bound == sessionID, nil
+	if bound != "" && bound == sessionID {
+		return true, nil
+	}
+	// A record that cannot be read holds nothing (the plugin's hooks fail open), and it is no error for the
+	// hooks from settings.json, which never needed one.
+	rec, err := m.Store.HookSessionRecord(sessionID)
+	if err != nil {
+		m.logf("hook sessions: %v", err)
+		return false, nil
+	}
+	return rec != nil && !rec.Closed && rec.Transport == store.HookTransportHook, nil
 }
 
 // OwnerPending returns the «owner reply pending» records after dropping the expired ones, and how

@@ -32,6 +32,8 @@ func TestMain(m *testing.M) {
 		}
 	}
 	_ = os.Unsetenv(jobs.JobEnvVar) // the tests set the job marker themselves where they need it
+	// The start gate reads the host's memory and load: off here, the machine running the suite may be busy.
+	_ = os.Setenv(jobs.StartGateEnvVar, "off")
 	// Run inside a job, the binary under test (hooked build) does not count that job's wrapper.
 	var outer []string
 	for _, find := range []func() (int, bool){jobs.WrapperAncestor, jobs.WrapperSession} {

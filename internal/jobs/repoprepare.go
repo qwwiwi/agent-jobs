@@ -32,9 +32,19 @@ import (
 // registry config), with the job's git environment, temp dir and marker. stdout and stderr go
 // (tail-capped) to <jobdir>/prepare.log. A non-zero exit, a timeout or a step that cannot run fails the
 // job before its runner starts ("prepare failed (...)"); the result goes into the wrapper's trusted
-// result record, so job_status and job_result show it. The time it takes counts against the job's
-// timeout_minutes. The command is the owner's (config.json, never the job's), and it runs before the
+// result record, so job_status and job_result show it. The time it takes does not count against the
+// job's timeout_minutes (see below). The command is the owner's (config.json, never the job's), and it runs before the
 // job does anything: the repository's own scripts it starts (install hooks) run as the agent user.
+//
+// One prepare at a time (issue #256): before the command runs the wrapper takes one of the box's prepare
+// slots (config prepare_parallel, default 1; the lock files live next to the gate lock, so the daemons of
+// every agent on the host share them), waiting in a FIFO queue for at most prepareLockWait. The whole
+// phase, the wait and the step, is off the job's clock: the wrapper records the phase's own deadline
+// in the job row before it waits (prepare_deadline: the daemon times the attempt out at that deadline
+// while the phase runs) and how long the phase took when it ends (prepare_sec: the job's deadline moves
+// by it). A step that timed out, was killed by a signal, never got a slot, or whose wrapper died in it
+// never started the runner: the daemon puts the job back into the queue (launchretry.go); a step that
+// fails by its own exit code is a real failure.
 
 // Prepare limits.
 const (
@@ -42,9 +52,16 @@ const (
 	DefaultPrepareTimeoutMinutes = 10
 	CeilingPrepareTimeoutMinutes = 60
 	PrepareLog                   = "prepare.log"
-	prepareReasonPrefix          = "prepare "
+	// DefaultPrepareParallel and CeilingPrepareParallel bound config prepare_parallel.
+	DefaultPrepareParallel = 1
+	CeilingPrepareParallel = 8
+	prepareReasonPrefix    = "prepare "
 	// prepareUnfinished is the Failure of the snapshot recorded before the command runs.
 	prepareUnfinished = prepareReasonPrefix + "did not finish (the wrapper ended while it ran)"
+	// prepareStopped is the Failure of a step a stop signal ended.
+	prepareStopped = prepareReasonPrefix + "stopped by a signal"
+	// prepareLockFailure starts the Failure of a step that never got a box slot (prepare_parallel).
+	prepareLockFailure = prepareReasonPrefix + "did not run: the prepare lock "
 )
 
 // PrepareStep is one entry of config prepare.
@@ -161,6 +178,13 @@ func prepareNote(j *store.Job) string {
 // agentjobs_testhooks build (repoprepare_testhooks.go), never in a release build.
 var prepareRecordFault string
 
+// prepareLockWait bounds the wait for a prepare slot: the longest step another job may run ahead.
+var prepareLockWait = CeilingPrepareTimeoutMinutes * time.Minute
+
+// prepareDeadlineGrace is added to the prepare phase's deadline: the step's own timeout ends the step
+// first, and the wrapper needs a moment to sweep and record it.
+const prepareDeadlineGrace = 2 * time.Minute
+
 // prepareTimeoutOverride replaces the prepare step's time limit (0 = the step's own): a test hook set
 // only in the agentjobs_testhooks build (repoprepare_testhooks.go), never in a release build.
 var prepareTimeoutOverride time.Duration
@@ -216,7 +240,7 @@ func runPrepareStep(jobDir, token string, st *store.Store, id string, log io.Wri
 	if release() || signalled {
 		fmt.Fprintln(log, "run-wrapper: stopped by a signal during the prepare step; the runner is not started")
 		if res != nil {
-			res.Ran, res.Failure = false, prepareReasonPrefix+"stopped by a signal"
+			res.Ran, res.Failure = false, prepareStopped
 		}
 		return res, 128 + int(syscall.SIGTERM)
 	}
@@ -275,6 +299,27 @@ func prepareStep(ctx context.Context, jobDir, token string, st *store.Store, id 
 	if prepareTimeoutOverride > 0 {
 		timeout = prepareTimeoutOverride
 	}
+	// The phase is off the job's clock from here on: its own deadline first, its length at the end.
+	phase := time.Now()
+	if err := st.SetPrepareStarted(id, token, phase.Add(prepareLockWait+timeout+prepareDeadlineGrace)); err != nil {
+		return fail(r, "record the prepare phase: %v", err)
+	}
+	defer func() {
+		if err := st.SetPrepareDone(id, token, int64(time.Since(phase).Round(time.Second)/time.Second)); err != nil {
+			fmt.Fprintln(log, "run-wrapper: prepare: record the phase's end:", err)
+		}
+	}()
+	lockDir := filepath.Dir(GateLockPath())
+	lease, err := acquireGateLock(ctx, gateLockReq{path: filepath.Join(lockDir, prepareSlotQueueName), wait: prepareLockWait, job: id,
+		detail: " prepare step", notes: log, steps: prepareLockSteps(lockDir, c.PrepareParallelSlots()), what: "prepare"})
+	if err != nil {
+		if ctx.Err() != nil {
+			return r, true // stopped while it waited
+		}
+		r.Failure = prepareLockFailure + "was not free in time: " + RedactPrintable(err.Error(), 300)
+		return r, false
+	}
+	defer lease.release()
 	fmt.Fprintf(log, "run-wrapper: prepare: %s (in %s, timeout %s)\n", RedactPrintable(step.Command, 300), dir, timeout)
 	start := time.Now()
 	out := &tailBuffer{max: AcceptanceLogBytes}

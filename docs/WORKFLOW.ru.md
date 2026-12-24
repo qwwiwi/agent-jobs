@@ -2,7 +2,7 @@
 
 > English version: [WORKFLOW.md](WORKFLOW.md)
 
-Эта страница о том, как агент работает с agent-jobs каждый день. [README](../README.ru.md) объясняет, что такое джобы и как они запускаются; [`prompts/orchestrator.md`](../prompts/orchestrator.md) перечисляет обязанности главной сессии с цитатами из [эталонного дизайна](REFERENCE.ru.md). Ниже «есть» значит «уже на `main`»; всё, что помечено **запланировано**, ссылается на пункт [PLAN.ru.md](PLAN.ru.md).
+Эта страница о том, как агент работает с agent-jobs каждый день. [README](../README.ru.md) объясняет, что такое джобы и как они запускаются; [`assets/prompts/orchestrator.md`](../assets/prompts/orchestrator.md) перечисляет обязанности главной сессии с цитатами из [эталонного дизайна](REFERENCE.ru.md). Ниже «есть» значит «уже на `main`»; всё, что помечено **запланировано**, ссылается на пункт [PLAN.ru.md](PLAN.ru.md).
 
 ## Правило
 

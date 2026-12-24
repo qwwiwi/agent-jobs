@@ -488,10 +488,7 @@ func (m *Manager) Stop(id, reason string) (*store.Job, error) {
 		return nil, fmt.Errorf("job %s is %s, only a queued or running job can be stopped: %w", id, j.Status, store.ErrImmutable)
 	}
 	dir := m.JobDir(id)
-	dur := 0
-	if j.StartedAt != nil {
-		dur = int(now.Sub(*j.StartedAt).Seconds())
-	}
+	dur := attemptSeconds(j, now)
 	if code, ok := m.completedCode(j); ok {
 		// The job ended before the stop: collect it as the tick would.
 		res := m.endedResult(j)
@@ -616,14 +613,24 @@ func estimateText(estimate, budget float64) string {
 // cents rounds a dollar amount down to whole cents.
 func cents(v float64) float64 { return math.Floor(v*100+1e-6) / 100 }
 
+// usedMinutes is what an attempt that took sec seconds and ended with errMsg counts of the job's
+// minutes: rounded up, and nothing for a launch that never reached the model (it is not the job's time,
+// as it is not its cost). The prepare phase is already out of sec (attemptSeconds).
+func usedMinutes(sec int, errMsg string) int {
+	if strings.Contains(errMsg, launchRetryMark) {
+		return 0
+	}
+	return (sec + 59) / 60
+}
+
 // attemptsUsage sums what all attempts of a job used so far (the archived ones and the row j): turns,
-// counted cost (chargedCost) and minutes (each attempt rounded up).
+// counted cost (chargedCost) and minutes (usedMinutes).
 func attemptsUsage(j *store.Job, earlier []store.Attempt) (turns int, cost float64, minutes int) {
-	turns, cost, minutes = j.Turns, chargedCost(j.CostUSD, j.CostUnknown, j.CostEstimateUSD, j.MaxBudgetUSD), (j.DurationSec+59)/60
+	turns, cost, minutes = j.Turns, chargedCost(j.CostUSD, j.CostUnknown, j.CostEstimateUSD, j.MaxBudgetUSD), usedMinutes(j.DurationSec, j.Error)
 	for _, a := range earlier {
 		turns += a.Turns
 		cost += chargedCost(a.CostUSD, a.CostUnknown, a.CostEstimateUSD, a.MaxBudgetUSD)
-		minutes += (a.DurationSec + 59) / 60
+		minutes += usedMinutes(a.DurationSec, a.Error)
 	}
 	return turns, cost, minutes
 }
@@ -641,7 +648,7 @@ func resumeLimits(j *store.Job, earlier []store.Attempt, l Limits) (store.Resume
 	out := store.ResumeLimits{
 		MaxTurns:       min(j.MaxTurns-j.Turns, leftTurns),
 		MaxBudgetUSD:   math.Min(cents(j.MaxBudgetUSD-prevCost), leftBudget),
-		TimeoutMinutes: min(j.TimeoutMinutes-(j.DurationSec+59)/60, leftMin),
+		TimeoutMinutes: min(j.TimeoutMinutes-usedMinutes(j.DurationSec, j.Error), leftMin),
 	}
 	unknown := ""
 	switch {
@@ -804,18 +811,35 @@ func (m *Manager) Resume(id, context string, l Limits) (*store.Job, error) {
 		// The requeued attempt starts with no zero-commits evidence (#132): the merge check sets it
 		// again from its own finding when this attempt ends.
 		m.clearNoCommits(id)
+		// Resumed by hand, the job is the user's start: auto_start being off holds it no longer. (A job
+		// that already ran is not held anyway: autoStartHold.)
+		if err := m.Store.ReleaseAutoStart(id, m.Now()); err != nil {
+			return nil, err
+		}
 		if err := m.underIdleLock(func() error {
 			return m.requeue(id, lim, "", strings.TrimRight(j.Brief, "\n")+"\n\n"+updateBlock(context))
 		}); err != nil {
 			return nil, err
 		}
+		m.resetSessionLine(id)
 		return m.Store.Get(id)
 	}
 	if err := m.queueResume(j, context, l); err != nil {
 		return nil, err
 	}
+	m.resetSessionLine(id)
 	m.Log.Printf("job %s: resume queued (attempt %d)", id, j.Attempt+1)
 	return m.Store.Get(id)
+}
+
+// resetSessionLine makes the line of the resumed job's next end due again (store ResetSessionLine): a
+// resume cancelled while still queued ends under the attempt number its last end had. A failure costs
+// only that line's wake and is logged.
+func (m *Manager) resetSessionLine(id string) {
+	if err := m.Store.ResetSessionLine(id); err != nil {
+		m.logf("job %s: session delivery: %v", id, err)
+	}
+	m.touchSessionWake()
 }
 
 // requeue puts a resumed job back in the queue, renewing its overlap admission in the same transaction
@@ -890,7 +914,8 @@ func (m *Manager) queueResume(j *store.Job, context string, l Limits) error {
 // neverRan reports whether an attempt ended without claude ever running: its launch was refused or
 // interrupted before the wrapper registered.
 func neverRan(turns int, errMsg string) bool {
-	return turns == 0 && (strings.HasPrefix(errMsg, "refused to start") || strings.HasPrefix(errMsg, "launch interrupted"))
+	return turns == 0 && (strings.HasPrefix(errMsg, "refused to start") || strings.HasPrefix(errMsg, "launch interrupted") ||
+		strings.Contains(errMsg, launchRetryMark))
 }
 
 func pick(v, d int) int {
@@ -1149,6 +1174,14 @@ func (m *Manager) prepareResume(j *store.Job, token string, codex *codexLaunch) 
 	fallback := brief + "\n" + m.previousAttempt(j, dir) + "\n" + update +
 		"\nNote: the previous " + StreamResult{Runner: j.Runner}.program() + " session could not be resumed, so this is a fresh session in the same work " +
 		"directory. Say so in the \"Not done / uncertain\" section of your report.\n"
+	if m.noAttemptRan(j) {
+		// No attempt of the job reached the model (launchretry.go): there is no session and no previous work
+		// to tell it about. It gets its brief, with what was amended while it waited.
+		fallback = brief
+		if strings.TrimSpace(j.PendingContext) != "" {
+			fallback += "\n" + updateBlock(j.PendingContext)
+		}
+	}
 	if err := writeFileReplace(filepath.Join(dir, fallbackPromptFile), []byte(fallback)); err != nil {
 		return launchPlan{}, err
 	}

@@ -333,7 +333,9 @@ func TestPrepareRerunOnResumeAfterFailure(t *testing.T) {
 func TestPrepareRecordsGroupAndProgress(t *testing.T) {
 	m := newManager(t)
 	repo := newRepo(t)
-	withPrepareConfig(t, m, []PrepareStep{{RepoGlob: filepath.Base(repo), Command: "touch ../prep-started; sleep 2"}}, "")
+	// The step stays alive until the test releases it (bounded, should the test die first).
+	cmd := "touch ../prep-started; sleep 1; i=0; while [ ! -e ../prep-release ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
+	withPrepareConfig(t, m, []PrepareStep{{RepoGlob: filepath.Base(repo), Command: cmd}}, "")
 	j := enqueue(t, m, "do it", inRepo(repo))
 	if err := m.Tick(); err != nil {
 		t.Fatal(err)
@@ -342,12 +344,17 @@ func TestPrepareRecordsGroupAndProgress(t *testing.T) {
 		_, err := os.Stat(filepath.Join(m.JobDir(j.ID), "prep-started"))
 		return err == nil
 	})
-	running := get(t, m, j.ID)
-	if running.AcceptancePGID <= 0 {
-		t.Fatalf("prepare process group not recorded: %d", running.AcceptancePGID)
-	}
+	// The wrapper records the group right after it starts the command, so the command may be ahead.
+	var running *store.Job
+	waitFor(t, "the prepare process group record", 30*time.Second, func() bool {
+		running = get(t, m, j.ID)
+		return running.AcceptancePGID > 0
+	})
 	if p := m.PrepareResultOf(running); p == nil || p.Ran || p.Failure != prepareUnfinished {
 		t.Fatalf("in-progress prepare result: %+v", p)
+	}
+	if err := os.WriteFile(filepath.Join(m.JobDir(j.ID), "prep-release"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	j = runToEnd(t, m, j.ID)
 	if j.Status != store.StatusSucceeded || j.AcceptancePGID != 0 {
@@ -434,8 +441,12 @@ func TestPrepareTimeoutFailsJob(t *testing.T) {
 	t.Setenv("AGENT_JOBS_TEST_PREPARE_TIMEOUT_MS", "300")
 	start := time.Now()
 	j := runToEnd(t, m, enqueue(t, m, "do it", inRepo(repo)).ID)
-	if j.Status != store.StatusFailed || !strings.HasPrefix(j.Error, "prepare failed (timeout after ") {
-		t.Fatalf("got %s %q", j.Status, j.Error)
+	// The attempt fails with the timeout; its runner never started, so the job is put back into the queue
+	// (launchretry.go, TestPrepareTimeoutIsRequeued).
+	atts, err := m.Store.Attempts(j.ID)
+	if err != nil || len(atts) != 1 || atts[0].Status != store.StatusFailed ||
+		!strings.HasPrefix(atts[0].Error, launchRetryPrefix+"prepare failed (timeout after ") || j.Status != store.StatusQueued {
+		t.Fatalf("got %s %q, attempts %+v %v", j.Status, j.Error, atts, err)
 	}
 	if took := time.Since(start); took > 12*time.Second {
 		t.Fatalf("the timed-out step took %s", took)

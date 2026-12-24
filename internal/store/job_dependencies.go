@@ -41,6 +41,9 @@ func overlapJSON(items []JobOverlap) string {
 	return string(b)
 }
 
+// errAutoStartNotInserted rolls back the ledger row of an automatic start whose job a cap kept out.
+var errAutoStartNotInserted = errors.New("auto start: the job was not inserted")
+
 func (s *Store) insertAdmitted(j *Job, checks []JobAdmission, insert func(querier) (sql.Result, error)) (bool, error) {
 	inserted := false
 	run := func(q querier) error {
@@ -69,6 +72,11 @@ func (s *Store) insertAdmitted(j *Job, checks []JobAdmission, insert func(querie
 				}
 			}
 		}
+		if j.AutoStart != nil {
+			if err := insertAutoStart(q, j); err != nil {
+				return err
+			}
+		}
 		res, err := insert(q)
 		if err != nil {
 			if jobIDTaken(err) {
@@ -81,13 +89,23 @@ func (s *Store) insertAdmitted(j *Job, checks []JobAdmission, insert func(querie
 		}
 		n, err := res.RowsAffected()
 		inserted = n > 0
+		if err == nil && !inserted && j.AutoStart != nil {
+			return errAutoStartNotInserted // a cap kept the job out: its ledger row goes with the rollback
+		}
+		if err == nil && inserted && j.AutoStart != nil {
+			err = insertAutoOrigin(q, j)
+		}
 		return err
 	}
 	var err error
-	if len(checks) > 0 {
+	if len(checks) > 0 || j.AutoStart != nil {
+		// The ledger row of an automatic start and its job are one transaction.
 		err = s.immediate(run)
 	} else {
 		err = run(s.db)
+	}
+	if errors.Is(err, errAutoStartNotInserted) {
+		err = nil
 	}
 	return inserted, err
 }

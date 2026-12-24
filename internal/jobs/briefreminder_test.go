@@ -50,6 +50,14 @@ func TestBriefReminder(t *testing.T) {
 	if line := remindPrompt(repo, "  [jobs:job-done] job x succeeded"); line != "" {
 		t.Errorf("daemon prompt: %q", line)
 	}
+	// A wake of the session is not an owner prompt; the user's words after its tag are.
+	wake := "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error\n</system-reminder>"
+	if line := remindPrompt(repo, wake); line != "" {
+		t.Errorf("wake prompt: %q", line)
+	}
+	if line := remindPrompt(repo, wake+"\nand now build it"); line == "" {
+		t.Error("the user's text after a notification got no reminder")
+	}
 	m.Cfg.SizeRequired = true
 	if line := remind(repo); !strings.HasSuffix(line, " "+SizeRuleNote+".") {
 		t.Errorf("size_required on: %q", line)
@@ -90,6 +98,27 @@ func TestParseUserPromptInput(t *testing.T) {
 	} {
 		if _, err := ParseUserPromptInput(strings.NewReader(raw)); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestNotificationPrompt(t *testing.T) {
+	for prompt, want := range map[string]bool{
+		"<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nx\n</system-reminder>": true,
+		" <task-notification><summary>Background command ended</summary></task-notification>\n":                                      true,
+		"<task-notification>a</task-notification><task-notification>b</task-notification>":                                           true,
+		"":                                     false,
+		"hi":                                   false,
+		"<system-reminder>x</system-reminder>": false,
+		"<task-notification>never closed":      false,
+		"<task-notification>a</task-notification> so what is this?":  false,
+		"what is <task-notification>a</task-notification>":           false,
+		"<task-notification>a</task-notification><system-reminder>x": false,
+		"<task-notification>a</task-notification>\n<other>x</other>": false,
+		"[jobs:job-done] x <task-notification></task-notification>":  false,
+	} {
+		if got := NotificationPrompt(prompt); got != want {
+			t.Errorf("NotificationPrompt(%q) = %v, want %v", prompt, got, want)
 		}
 	}
 }

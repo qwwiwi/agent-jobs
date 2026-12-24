@@ -111,14 +111,38 @@ func (c Config) validateAcceptance() error {
 // jobDeadline is when the daemon times a running job out: its timeout from the start, or, once its
 // acceptance command started, the later acceptance deadline the wrapper recorded with the start (from
 // the acceptance timeout the wrapper applies, so a config changed while the daemon runs cannot cut it
-// short). The attempt's wait for the box-wide gate lock (GateWaitSec, #208) moves it too. It only
-// preselects: the decision is store.ClaimTimeout, made against the row as it is then.
+// short). The attempt's wait for the box-wide gate lock (GateWaitSec, #208) moves it too, and so does
+// its prepare phase (the wait for the prepare lock and the step, PrepareSec); while that phase runs the
+// deadline is the phase's own (PrepareDeadline), not the job's. It only preselects: the decision is
+// store.ClaimTimeout, made against the row as it is then.
 func jobDeadline(j *store.Job) time.Time {
-	d := j.StartedAt.Add(time.Duration(j.TimeoutMinutes)*time.Minute + time.Duration(j.GateWaitSec)*time.Second)
+	d := jobClockStart(j).Add(time.Duration(j.TimeoutMinutes)*time.Minute + time.Duration(j.GateWaitSec)*time.Second)
+	if j.PrepareDeadline != nil {
+		d = *j.PrepareDeadline
+	}
 	if j.AcceptanceDeadline != nil && j.AcceptanceDeadline.After(d) {
 		d = *j.AcceptanceDeadline
 	}
 	return d
+}
+
+// jobClockStart is when the clock of j's attempt started: its start moved by its prepare phase
+// (PrepareSec), which is off the job's clock. Whatever counts the job's time from its start (the
+// daemon's deadline, the acceptance step's wait for the gate lock, the attempt's duration) counts from
+// here; store.ClaimTimeout does the same in SQL. j must have started.
+func jobClockStart(j *store.Job) time.Time {
+	return j.StartedAt.Add(time.Duration(j.PrepareSec) * time.Second)
+}
+
+// attemptSeconds is how long j's attempt ran on the job's clock until now (0 before it started): what
+// its row records as its duration and what counts in the minutes all attempts share (attemptsUsage).
+// An attempt that ends while its prepare phase still runs (PrepareDeadline set, PrepareSec not yet
+// written) used none of the job's time.
+func attemptSeconds(j *store.Job, now time.Time) int {
+	if j.StartedAt == nil || j.PrepareDeadline != nil {
+		return 0
+	}
+	return max(int(now.Sub(jobClockStart(j)).Seconds()), 0)
 }
 
 // acceptanceDeadline is the deadline the wrapper records when it starts an acceptance command at now.
@@ -242,8 +266,8 @@ type wrapperAcceptance struct {
 	timeout time.Duration
 	st      *store.Store
 	id      string
-	// started and jobTimeout are the attempt's start and the job's timeout: they bound the step's wait
-	// for the gate lock (acceptanceLockWait).
+	// started and jobTimeout are the start of the attempt's clock (jobClockStart) and the job's timeout:
+	// they bound the step's wait for the gate lock (acceptanceLockWait).
 	started    time.Time
 	jobTimeout time.Duration
 	// gateSlots is config gate_max_parallel: the box slots the step's gate lock takes one of.
@@ -251,7 +275,7 @@ type wrapperAcceptance struct {
 }
 
 // acceptanceLockWait bounds the acceptance step's wait for the box-wide gate lock by what the job has
-// left: the daemon times it out at its timeout from the start plus its gate-wait credit, and the credit
+// left: the daemon times it out at its timeout from the start of its clock (started) plus its gate-wait credit, and the credit
 // grows with the wait up to the timeout, so a wait cannot outlast start + 2 x timeout. The step gives up
 // acceptanceLockMargin before that (at most AcceptanceGateLockWait); 0 means one try. jobBound is true
 // when the bound comes from the job's time rather than AcceptanceGateLockWait.
@@ -286,7 +310,8 @@ func openAcceptance(jobDir, token string) (*wrapperAcceptance, error) {
 	}
 	a := &wrapperAcceptance{cmd: j.AcceptanceCmd, st: st, id: j.ID, jobTimeout: time.Duration(j.TimeoutMinutes) * time.Minute}
 	if j.StartedAt != nil {
-		a.started = *j.StartedAt
+		// Read after the prepare phase, so its length is in the row: the wait counts from its end.
+		a.started = jobClockStart(j)
 	}
 	if a.cmd == "" {
 		return a, nil

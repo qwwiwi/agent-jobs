@@ -57,6 +57,13 @@ Decide this BEFORE `job_start`: if the brief needs live remote data, collect it 
 
 job_start returns the id at once; the daemon starts the job within a minute, at most `max_running` at a time per agent (config.json, default two). Do not poll it in a loop: wait for the job-done line.
 
+After job_start:
+
+1. Say in one line what you started, then end your turn. Do not sleep, and do not call `job_status` in a loop.
+2. The session is woken with the `[jobs:job-done]` line when the job ends: typed into the tmux pane, or, without tmux, delivered by the plugin's Stop hook, which waits in the background. A line that starts with `[jobs:still-running]` means a job has not ended after two hours: usually there is nothing to do, end the turn again (it comes at most three times in a row). When it says that no job is running or that the daemon is not running, do once what it says (look at `job_status`, or tell the owner to run `agent-jobs setup`). A line that starts with `[jobs:auto-start]` and says a task was not started names the reason: fix the task's plan with `milestone_set`, or tell the owner.
+3. Only if `agent-jobs doctor delivery` (or `system_doctor`, field `delivery`) says nothing wakes this session: start `~/.agent-jobs/bin/agent-jobs wait --agent <agent>` once as a background command and end your turn. It prints the line when the job ends. If it answers at once that something already waits, that is fine.
+4. A line you missed is shown before the next prompt. Each line comes once.
+
 What the job gets on its own, so the brief need not repeat it: the hard rules, the owner's rules (the job profile), the project card of the repository if one exists, the kind checklist and the report contract.
 
 Inside a job:

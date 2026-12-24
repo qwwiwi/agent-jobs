@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -42,6 +43,8 @@ type Milestone struct {
 	UpdatedAt time.Time
 	ClosedAt  *time.Time
 	CloseNote string
+	// AutoStart marks a milestone whose ready tasks the daemon may start by itself (G03; off by default).
+	AutoStart bool
 }
 
 // MilestoneTask is one task of a milestone, keyed T1, T2, … inside it. Its status is derived from its
@@ -64,6 +67,15 @@ type MilestoneTask struct {
 	UpdatedAt time.Time
 	// Sources are the git URLs planned for the task's jobs (G02; sources.go stores them).
 	Sources []string
+	// The task's own plan of its job (G03): a job_start on the task that leaves a field out gets the
+	// stored one. "" / nil = none planned. Repo "" is the milestone's repository, Base "" its branch.
+	Brief      string
+	Kind       string
+	Model      string
+	Complexity string
+	Repo       string
+	Base       string
+	Paths      []string
 }
 
 // milestonesSchema is applied at the end of every Open, after the jobs columns and the gate tables exist:
@@ -108,6 +120,42 @@ var milestoneMigrations = []string{
 	`ALTER TABLE milestone_tasks ADD COLUMN skills TEXT NOT NULL DEFAULT ''`,
 	// #119: the reason of each depends_on edge (a JSON object, dependency key -> reason; '' = none).
 	`ALTER TABLE milestone_tasks ADD COLUMN depends_why TEXT NOT NULL DEFAULT ''`,
+	// G03: a task's own plan of its job ('' = none; paths is a JSON array, '' = none) and the milestone's
+	// auto-start switch. Additive: a binary without them names its columns and leaves these alone.
+	`ALTER TABLE milestone_tasks ADD COLUMN brief TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestone_tasks ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestone_tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestone_tasks ADD COLUMN complexity TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestone_tasks ADD COLUMN repo TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestone_tasks ADD COLUMN base TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestone_tasks ADD COLUMN paths TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestones ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 0`,
+	// The session that switched auto_start on and its project directory ('' = not known): the origin of
+	// the jobs the daemon starts on the milestone, so their job-done lines reach a session without tmux.
+	`ALTER TABLE milestones ADD COLUMN auto_session TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE milestones ADD COLUMN auto_cwd TEXT NOT NULL DEFAULT ''`,
+}
+
+// SetMilestoneAutoOrigin records the session that switched auto_start on for milestone id, and its
+// project directory. It is not a change of the milestone's plan, so updated_at stays.
+func (s *Store) SetMilestoneAutoOrigin(id int64, sessionID, cwd string) error {
+	if _, err := s.db.Exec(`UPDATE milestones SET auto_session = ?, auto_cwd = ? WHERE id = ?`, sessionID, cwd, id); err != nil {
+		return fmt.Errorf("milestone auto origin: %w", err)
+	}
+	return nil
+}
+
+// MilestoneAutoOrigin returns what SetMilestoneAutoOrigin recorded for milestone id; both are "" when
+// nothing was, also in a database from before the columns (opened read-only, so not migrated).
+func (s *Store) MilestoneAutoOrigin(id int64) (sessionID, cwd string, err error) {
+	err = s.db.QueryRow(`SELECT auto_session, auto_cwd FROM milestones WHERE id = ?`, id).Scan(&sessionID, &cwd)
+	if errors.Is(err, sql.ErrNoRows) || (err != nil && strings.Contains(err.Error(), "no such column")) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("milestone auto origin: %w", err)
+	}
+	return sessionID, cwd, nil
 }
 
 // milestoneStamp is the updated_at of a milestone write: the database's clock in Unix seconds, but never
@@ -160,7 +208,7 @@ func migrateMilestoneTriggers(db *sql.DB) error {
 	return nil
 }
 
-const milestoneCols = `id, title, goal, repo, branch, checklist_id, ord, status, max_parallel, created_at, updated_at, closed_at, close_note`
+const milestoneCols = `id, title, goal, repo, branch, checklist_id, ord, status, max_parallel, created_at, updated_at, closed_at, close_note, auto_start`
 
 func scanMilestone(r scanner) (*Milestone, error) {
 	var ms Milestone
@@ -168,7 +216,7 @@ func scanMilestone(r scanner) (*Milestone, error) {
 	var maxPar, closed sql.NullInt64
 	var created, updated int64
 	if err := r.Scan(&ms.ID, &ms.Title, &ms.Goal, &ms.Repo, &ms.Branch, &checklistID, &ms.Order, &ms.Status, &maxPar,
-		&created, &updated, &closed, &ms.CloseNote); err != nil {
+		&created, &updated, &closed, &ms.CloseNote, &ms.AutoStart); err != nil {
 		return nil, err
 	}
 	ms.ChecklistID = checklistID.String
@@ -213,8 +261,8 @@ func (s *Store) CreateMilestone(ms *Milestone, tasks []MilestoneTask, now time.T
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(`INSERT INTO milestones (title, goal, repo, branch, checklist_id, ord, status, max_parallel,
-		created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, `+milestoneStamp+`)`, ms.Title, ms.Goal, ms.Repo, ms.Branch,
-		nullString(ms.ChecklistID), ms.Order, MilestoneOpen, nullInt(ms.MaxParallel), now.Unix())
+		auto_start, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+milestoneStamp+`)`, ms.Title, ms.Goal, ms.Repo, ms.Branch,
+		nullString(ms.ChecklistID), ms.Order, MilestoneOpen, nullInt(ms.MaxParallel), ms.AutoStart, now.Unix())
 	if err != nil {
 		return 0, fmt.Errorf("create milestone: %w", err)
 	}
@@ -251,7 +299,21 @@ func upsertTask(tx execer, id int64, t MilestoneTask, now time.Time) error {
 		dependsWhyJSON(t.DependsWhy), id, t.Key); err != nil {
 		return fmt.Errorf("write task %s depends_why: %w", t.Key, err)
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE milestone_tasks SET brief = ?, kind = ?, model = ?, complexity = ?, repo = ?, base = ?,
+		paths = ? WHERE milestone_id = ? AND key = ?`, t.Brief, t.Kind, t.Model, t.Complexity, t.Repo, t.Base, taskPathsJSON(t.Paths),
+		id, t.Key); err != nil {
+		return fmt.Errorf("write task %s plan: %w", t.Key, err)
+	}
 	return writeTaskSources(tx, id, t)
+}
+
+// taskPathsJSON stores a task's planned paths as a JSON array, so a comma in a path survives ("" for none).
+func taskPathsJSON(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(paths)
+	return string(b)
 }
 
 // dependsWhyJSON stores the edge reasons as a JSON object ("" for none).
@@ -370,7 +432,8 @@ func (s *Store) MilestoneTasks(ctx context.Context, id int64) ([]MilestoneTask, 
 }
 
 func milestoneTasks(ctx context.Context, q queryer, id int64) ([]MilestoneTask, error) {
-	rows, err := q.QueryContext(ctx, `SELECT milestone_id, key, title, depends_on, covers, skills, depends_why, dropped, created_at, updated_at
+	rows, err := q.QueryContext(ctx, `SELECT milestone_id, key, title, depends_on, covers, skills, depends_why, dropped, created_at, updated_at,
+		brief, kind, model, complexity, repo, base, paths
 		FROM milestone_tasks WHERE milestone_id = ? ORDER BY rowid`, id)
 	if err != nil {
 		return nil, fmt.Errorf("milestone tasks: %w", err)
@@ -379,10 +442,15 @@ func milestoneTasks(ctx context.Context, q queryer, id int64) ([]MilestoneTask, 
 	var out []MilestoneTask
 	for rows.Next() {
 		var t MilestoneTask
-		var deps, covers, skills, why string
+		var deps, covers, skills, why, paths string
 		var created, updated int64
-		if err := rows.Scan(&t.MilestoneID, &t.Key, &t.Title, &deps, &covers, &skills, &why, &t.Dropped, &created, &updated); err != nil {
+		if err := rows.Scan(&t.MilestoneID, &t.Key, &t.Title, &deps, &covers, &skills, &why, &t.Dropped, &created, &updated,
+			&t.Brief, &t.Kind, &t.Model, &t.Complexity, &t.Repo, &t.Base, &paths); err != nil {
 			return nil, fmt.Errorf("scan task: %w", err)
+		}
+		if paths != "" {
+			// A value that is not a JSON array leaves the task without planned paths rather than failing the read.
+			_ = json.Unmarshal([]byte(paths), &t.Paths)
 		}
 		t.DependsOn, t.Covers, t.Skills = SplitNames(deps), SplitNames(covers), SplitNames(skills)
 		if why != "" {
@@ -471,7 +539,7 @@ type MilestoneGraphCheck func(g AdmissionGraph) error
 
 // UpdateMilestone applies edit to milestone id in one BEGIN IMMEDIATE transaction (so it cannot slip
 // between the reads and the writes of a concurrent job admission): the row's editable fields (title,
-// goal, branch, order, status, max_parallel, closed_at, close_note) and the tasks edit returns are
+// goal, branch, order, status, max_parallel, closed_at, close_note, auto_start) and the tasks edit returns are
 // written, and updated_at moves (milestoneStamp: now is not used for it). The checks see the graph of
 // all active jobs and their milestones, the edited milestone with its tasks as stored before the edit.
 func (s *Store) UpdateMilestone(ctx context.Context, id int64, now time.Time, edit MilestoneEdit, checks ...MilestoneGraphCheck) error {
@@ -504,8 +572,8 @@ func (s *Store) UpdateMilestone(ctx context.Context, id int64, now time.Time, ed
 			}
 		}
 		if _, err := q.ExecContext(ctx, `UPDATE milestones SET title=?, goal=?, branch=?, ord=?, status=?, max_parallel=?, closed_at=?,
-		close_note=?, updated_at=`+milestoneStamp+` WHERE id=?`, next.Title, next.Goal, next.Branch, next.Order, next.Status,
-			nullInt(next.MaxParallel), ts(next.ClosedAt), next.CloseNote, id); err != nil {
+		close_note=?, auto_start=?, updated_at=`+milestoneStamp+` WHERE id=?`, next.Title, next.Goal, next.Branch, next.Order, next.Status,
+			nullInt(next.MaxParallel), ts(next.ClosedAt), next.CloseNote, next.AutoStart, id); err != nil {
 			return fmt.Errorf("set milestone: %w", err)
 		}
 		for _, t := range upserts {
