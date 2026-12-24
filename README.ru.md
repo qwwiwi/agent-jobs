@@ -62,8 +62,8 @@
 
 | | Claude Code CLI (терминал) | Приложение Claude | Фоновая служба |
 |---|---|---|---|
-| **Linux** (x86-64, ARM64) | да | TODO-DESKTOP | systemd, только для вашего пользователя |
-| **macOS** (Intel, Apple silicon) | да | TODO-DESKTOP | launchd, только для вашего пользователя |
+| **Linux** (x86-64, ARM64) | да | не проверяли | systemd, только для вашего пользователя |
+| **macOS** (Intel, Apple silicon) | да | проверяется | launchd, только для вашего пользователя |
 
 **Не поддерживаются:**
 

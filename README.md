@@ -62,8 +62,8 @@ Something not working? Run `/agent-jobs:doctor`: it checks each part and names t
 
 | | Claude Code CLI | Claude desktop app | Background service |
 |---|---|---|---|
-| **Linux** (x86-64, ARM64) | yes | TODO-DESKTOP | systemd, for your user only |
-| **macOS** (Intel, Apple silicon) | yes | TODO-DESKTOP | launchd, for your user only |
+| **Linux** (x86-64, ARM64) | yes | not tested | systemd, for your user only |
+| **macOS** (Intel, Apple silicon) | yes | in testing | launchd, for your user only |
 
 **Not supported:**
 
