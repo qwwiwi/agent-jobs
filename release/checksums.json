@@ -1,10 +1,10 @@
 {
-  "version": "v1.0.0-rc.1",
+  "version": "v1.0.0",
   "go": "go1.27.2",
   "files": [
-    {"platform": "darwin-amd64", "file": "agent-jobs-v1.0.0-rc.1-darwin-amd64", "size": 21847856, "sha256": "56ab2d08d047e3a95383f9ffe5c93ce693619467b34c762c822b3edd117d7902"},
-    {"platform": "darwin-arm64", "file": "agent-jobs-v1.0.0-rc.1-darwin-arm64", "size": 20296274, "sha256": "c2f6eff49b669a41d05c0bcb0550e177ee05f8b0175a9ab0fee0fa65a5f174d6"},
-    {"platform": "linux-amd64", "file": "agent-jobs-v1.0.0-rc.1-linux-amd64", "size": 21737596, "sha256": "fd62961a7f7bb750f1aa3ca20f5f70806ffbdb73921ba74ec08fdc8ddf544272"},
-    {"platform": "linux-arm64", "file": "agent-jobs-v1.0.0-rc.1-linux-arm64", "size": 20054140, "sha256": "b6081580e3620d42afd0b015818186f876fa3416b315e9506c1eedf41cbe6ce9"}
+    {"platform": "darwin-amd64", "file": "agent-jobs-v1.0.0-darwin-amd64", "size": 21847856, "sha256": "923f3edeb7a70d1ff7aeec4f80fb848480eacc076d96f142eb890d1b1895a319"},
+    {"platform": "darwin-arm64", "file": "agent-jobs-v1.0.0-darwin-arm64", "size": 20296274, "sha256": "64af8c360efff31c8d468f54fc464f62acfd4fe37db28a7d5e83700f8685b01b"},
+    {"platform": "linux-amd64", "file": "agent-jobs-v1.0.0-linux-amd64", "size": 21737596, "sha256": "7867e945e21f26ffcdd93bab2415ac67a2159292a7e826503447ba1b3afb8a28"},
+    {"platform": "linux-arm64", "file": "agent-jobs-v1.0.0-linux-arm64", "size": 20054140, "sha256": "357852720b983b99a5ba70a609f958d37f093e396ccd0788966553b6f2e896f3"}
   ]
 }
