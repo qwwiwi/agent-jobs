@@ -1092,7 +1092,7 @@ The sections below are the manual way: a build from a checkout, `scripts/install
 **Build and check**
 
 ```bash
-go build -ldflags "-X main.version=v0.6.0" -o ~/.local/bin/agent-jobs ./cmd/agent-jobs
+go build -ldflags "-X main.version=v1.0.0" -o ~/.local/bin/agent-jobs ./cmd/agent-jobs
 git config core.hooksPath .githooks   # once per clone: pre-push runs scripts/check.sh
 scripts/check.sh                       # plugin manifests, gofmt, go vet, go test
 ```
