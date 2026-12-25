@@ -68,12 +68,17 @@ itself). It needs `curl` and `sha256sum` or `shasum`, which linux and macOS have
 
 The bootstrap never deletes an installed version, because a running daemon keeps executing the
 versioned file it was started from, its jobs call that same path for their guard hook and MCP
-server, and another session may be installing another version at the same moment. Old versions
-are removed by the setup / doctor step (not built yet), only after it has restarted the daemon:
-it keeps the file the launcher resolves to and every file the daemon or a running job still
-uses, and deletes the other `agent-jobs-*` files in `${CLAUDE_PLUGIN_DATA}/bin/`.
+server, and another session may be installing another version at the same moment.
 
-It prints at most one line and always exits 0, so a failure never breaks the session
+Setup removes no old version either. `agent-jobs doctor --fix` does (without `--fix`, as
+`/agent-jobs:doctor` runs it, it only lists them). It keeps the file the launcher resolves to and
+removes another `agent-jobs-*` file in `${CLAUDE_PLUGIN_DATA}/bin/` only when the plugin is
+installed and enabled, the launcher points into that directory, the daemon has been restarted on
+that file, the agent has no running job, no process or settings file uses the old one, and it is
+more than an hour old. In any doubt, and always on macOS (there is no `/proc` to prove it), old
+versions stay and the report says why. More in the [guide](GUIDE.md), under "Installed twice".
+
+The bootstrap prints at most one line and always exits 0, so a failure never breaks the session
 (`--strict` exits 1 instead, for a setup or doctor command that wants to know).
 
 `/agent-jobs:setup` does not wait for a session start. A session that was already open when the

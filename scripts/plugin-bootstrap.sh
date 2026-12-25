@@ -18,8 +18,8 @@
 #
 # It never deletes an installed version. A running daemon executes the versioned file it was
 # started from, and its jobs call that path (guard hook, MCP server), and another session may be
-# installing another version right now; this script can know neither. Old versions are removed by
-# setup / doctor, after a daemon restart (docs/PLUGIN-BINARY.md).
+# installing another version right now; this script can know neither. Old versions are removed only
+# by `agent-jobs doctor --fix`, after a daemon restart (docs/PLUGIN-BINARY.md).
 #
 # After a failed or refused download it leaves a stamp file and does not try again for 10 minutes
 # (--strict tries anyway), so a slow network holds at most one session start per 10 minutes.

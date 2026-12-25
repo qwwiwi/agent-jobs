@@ -1,6 +1,6 @@
 {
   "name": "agent-jobs",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0",
   "description": "Background jobs for Claude Code: long work runs as separate one-shot agents with their own git worktree, limits and a fixed report, and the session gets one line when a job ends.",
   "author": {
     "name": "Dashi Eshiev",
