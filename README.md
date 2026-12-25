@@ -152,6 +152,20 @@ A large project is split into **milestones** (stages of work), a milestone into 
 
 Independent tasks run in parallel, and a task whose dependency is not done waits. A task's status comes from its jobs and is never set by hand. A task becomes `done` (its job's outcome is `accepted`, `extended` or `reworked`) only after Claude has judged the result. With `auto_start: true` (off by default) the service itself starts each ready task that has a brief. Details and an example: [guide, Milestones](docs/GUIDE.md#milestones).
 
+## Set up an autonomous agent
+
+Jobs give the main agent hands. What it may decide alone is set by its rules file.
+
+- **Rules:** [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md) is a `CLAUDE.md` template with placeholders (in Russian): what the agent does alone, what needs the owner's yes, how it checks work before saying "done".
+- **Telegram:** [dashi-plugin-claude-code](https://github.com/qwwiwi/dashi-plugin-claude-code) lets you talk to the agent from your phone.
+- **Heavy tests and builds:** [server-rent](https://github.com/qwwiwi/server-rent) rents a server for the length of one run.
+
+**Keep the context small.** A long session re-reads its whole context on every step. Recent Claude Code versions already compact current 1M-window models [near 400K tokens](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds), with some exceptions. To fix the value yourself, run `/autocompact 400k` in the session, or add this to the agent's `.claude/settings.json` and restart. Our own agent runs with this value, and compaction starts at about 368,000 tokens.
+
+```json
+{ "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000" } }
+```
+
 ## More features
 
 | Feature | What it gives you |
