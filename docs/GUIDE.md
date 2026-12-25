@@ -872,7 +872,7 @@ Register the hooks in the orchestrator's Claude Code settings (the `settings.jso
 
 **Skills picker** (G01, optional): `agent-jobs hook skills-picker --agent A`, registered as a `PreToolUse` hook on `milestone_create` and `job_start` (the matcher names the tools under your MCP server's name), asks for skills once per milestone instead of once per job. On `milestone_create` it names the tasks without a `skills` list and asks to plan them right away, before the first `job_start`, in one `milestone_set` (the hook does not block, so the milestone is created as given; with `skill_list`; `[]` keeps the defaults); a `job_start` on a milestone task is not asked again (the task's plan applies); a `job_start` of no milestone without `skills` (and without a `skills: none` line) is asked to check the catalog. It only adds context for the model (`additionalContext`): it never blocks a call, needs no field and reads no state of the call (`--agent A`, or `AGENT_JOBS_AGENT`, only attributes the added context in `wake_stats`; without either the hook says on stderr that the injection is not counted); bad input goes to stderr and exits 0, and inside a job it is silent.
 
-**Plugin hooks** (#238). With the Claude Code plugin installed you register none of the hooks above by hand: the plugin ships them (`hooks/hooks.json`), and they work in the Claude Code CLI and in the Claude desktop app, with or without tmux.
+**Plugin hooks** (#238). With the Claude Code plugin installed you register none of the hooks above by hand: the plugin ships them (`hooks/hooks.json`), and they work in the Claude Code CLI with or without tmux. The Claude desktop app has not been tested.
 
 | Event | What the plugin's hook does | Switch |
 |---|---|---|
@@ -1056,7 +1056,7 @@ Requires Go 1.27, git, the `claude` CLI (tested with 2.1.301 on macOS and 2.1.30
 
 **Install with the Claude Code plugin (one command)**
 
-With only Claude Code on the machine (terminal or the Claude desktop app, Linux or macOS): add the plugin with `/plugin marketplace add qwwiwi/agent-jobs` and `/plugin install agent-jobs@agent-jobs`, then run `/agent-jobs:setup` once. The command runs `agent-jobs setup`, which you can also run yourself:
+With only Claude Code on the machine (in a terminal on Linux or macOS; the Claude desktop app has not been tested): add the plugin with `/plugin marketplace add qwwiwi/agent-jobs` and `/plugin install agent-jobs@agent-jobs`, then run `/agent-jobs:setup` once. The command runs `agent-jobs setup`, which you can also run yourself:
 
 ```bash
 ~/.agent-jobs/bin/agent-jobs setup                       # the only agent on this machine, else a new one called "main"
