@@ -17,6 +17,10 @@ It is for anyone who uses Claude Code and has work that takes longer than a few 
 - **Your project stays safe from half-done work.** A job that works on your code gets its own copy of the project (a git worktree) and saves its changes there. It is told never to push or publish, and its guard blocks the usual ways to do so.
 - **Every job has limits and ends with a report.** Time, turns and budget are capped. The report has a fixed form, with a section on what was not done.
 
+## Where it fits
+
+Part of a wider setup: content, funnel and sales run with the help of agents. Task here: do long work in the background and bring back a report, so the agent stays free to talk. The whole map (in Russian): [system map](https://github.com/qwwiwi/content-strategy/blob/main/SYSTEM.md).
+
 ## Quick start
 
 You need Linux or macOS and Claude Code, logged in. You do not need Go, a clone of this repository, tmux or any config files.
