@@ -51,6 +51,9 @@ type StreamResult struct {
 	// job before its runner started ("" = passed or none).
 	Prepare        *PrepareResult `json:",omitempty"`
 	PrepareFailure string         `json:",omitempty"`
+	// AffectedCommit is the runner's result commit. It also pins the branch publication target.
+	AffectedCommit string                `json:",omitempty"`
+	AffectedChecks *AffectedChecksResult `json:",omitempty"`
 	// NoLogin is what claude said when it ended without a login (loginRefusal; "" = it did not): the
 	// result text itself is not kept in the wrapper's record.
 	NoLogin string `json:",omitempty"`
@@ -959,10 +962,23 @@ func RunWrapper(jobDir, token string, argv []string, opts WrapperOptions) int {
 		terminalOK = codexStreamFailure(res) == ""
 	}
 	if code == 0 && terminalOK && !sw.Incomplete() && hasReport(jobDir) {
-		// The acceptance step catches the stop signals itself: meanwhile the journal's SIGTERM handler only
-		// writes the line and leaves the wrapper's exit to the step.
+		j, err := st.Get(id)
+		if err != nil {
+			fmt.Fprintln(stderrLog, "run-wrapper: check job row:", err)
+			return 2
+		}
+		if j.AffectedProfileVersion != "" {
+			res.AffectedCommit, _ = affectedHead(filepath.Join(jobDir, "work"))
+			// Preserve the runner's commit for publication even if a command moves HEAD
+			// and the wrapper dies before it can record completion.
+			if err := record(res); err != nil {
+				fmt.Fprintln(stderrLog, "run-wrapper: record result commit:", err)
+				return 2
+			}
+		}
+		// The journal logs stop signals while acceptance handles process cleanup and exit.
 		costJournal.stopsCaughtElsewhere(true)
-		rc := runAcceptanceStep(jobDir, token, stderrLog, &res)
+		rc := runAcceptanceStep(jobDir, token, st, j, stderrLog, &res)
 		costJournal.stopsCaughtElsewhere(false)
 		if rc != 0 {
 			if rc > 128 {

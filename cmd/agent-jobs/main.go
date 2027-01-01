@@ -51,6 +51,7 @@ const usage = `usage: agent-jobs <command> [flags]
                                            --skills: edits to the default catalog skills
                                            --size: fix/general (Wave F; required with config
                                            size_required); large needs covers (job_start only)
+             [--checks affected]         run affected checks before and after the job answers
              [--acceptance-cmd CMD]       fix/general: one-line shell command the job must
                                            pass in its worktree after claude exits 0
                                            (needs config acceptance_allowed)
@@ -165,6 +166,7 @@ const usage = `usage: agent-jobs <command> [flags]
                                            time, delivery (session or job kind), next and last firing
   checks     --agent A [--json]            the agent's dead-man's switch checks (check_* MCP tools):
                                            cron, grace, state (ok/late/missed/waiting), last mark
+  checks run                              run affected checks from the job worktree root
   check add --agent A NAME --cron C [--allowed-schedule-ids 1,2]
   check set --agent A NAME [--allowed-schedule-ids 1,2] [--cron C] [--grace-minutes N] [--enabled=false]
   check mark --agent A NAME [--note T]     leave a completion mark for the check NAME
@@ -342,6 +344,15 @@ func main() {
 	case "watcher":
 		err = cmdWatcher(args)
 	case "checks":
+		if len(args) == 1 && args[0] == "run" {
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			code, err := jobs.RunAffectedChecks(ctx, os.Stdout)
+			stop()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "agent-jobs: affected checks:", err)
+			}
+			os.Exit(code)
+		}
 		err = cmdChecks(args)
 	case "check":
 		err = cmdCheck(args)
@@ -387,15 +398,18 @@ func main() {
 
 // refuseInsideJob: no nested jobs. Inside a job – the env marker AGENT_JOBS_JOB is set (the wrapper
 // sets it on every job) or an ancestor process is the job wrapper (Linux /proc) – only the job's own
-// MCP server (`mcp --role job`), the gate runner (`gate run`: it reads no jobs, only takes the box-wide
-// gate lock for a heavy step, #208), the guard hook, run-wrapper and help run; every command that reads
-// or changes the agent's jobs is refused. open() adds the session check once the agent is known.
+// MCP server (`mcp --role job`), `gate run`, `checks run`, the guard hook, run-wrapper and help run.
+// Every command that reads or changes the agent's jobs is refused. open() adds the session check once the agent is known.
 func refuseInsideJob(cmd string, args []string) string {
 	switch cmd {
 	case "run-wrapper", "guard", "-h", "--help", "help", "version", "--version":
 		return ""
 	case "gate":
 		if len(args) > 0 && args[0] == "run" {
+			return ""
+		}
+	case "checks":
+		if len(args) == 1 && args[0] == "run" {
 			return ""
 		}
 	case "mcp":
@@ -726,6 +740,7 @@ func cmdStart(args []string) error {
 	fs.StringVar(&r.Runner, "runner", "", "claude|codex (default: codex for a gpt-* model, else claude)")
 	fs.StringVar(&r.ReasoningEffort, "reasoning-effort", "", "reasoning effort: low|medium|high on codex (default: config, else high), "+
 		"low|medium|high|xhigh|max on claude (default: effort_by_kind, else high; general medium)")
+	fs.StringVar(&r.Checks, "checks", "", "affected: run checks from the repository base profile (needs config acceptance_allowed)")
 	fs.StringVar(&r.AcceptanceCmd, "acceptance-cmd", "", "fix/general: shell command (one line, max 1 KB) run in the worktree after claude exits 0; non-zero fails the job (needs config acceptance_allowed)")
 	fs.BoolVar(&r.OwnerWaits, "owner-waits", false, "the owner asked for this job: its done line says «owner waits» and the Stop hook holds the session until owner_replied")
 	fs.StringVar(&r.Size, "size", "", "small|large (Wave F): fix and general jobs declare it, required when config size_required is on; "+
@@ -966,6 +981,13 @@ func cmdStatus(args []string) error {
 	fmt.Printf("dir:       %s\n", m.JobDir(j.ID))
 	if p := m.PrepareResultOf(j); p != nil {
 		fmt.Printf("prepare:   %s (%s)\n", p.Command, prepareWord(*p))
+	}
+	if checks := m.AffectedChecksOf(j); checks != nil {
+		status := checks.Status
+		if status == "nothing_selected" {
+			status = checks.Reason
+		}
+		fmt.Printf("checks:    affected (%s)\n", status)
 	}
 	if j.AcceptanceCmd != "" {
 		fmt.Printf("accept:    %s (%s)\n", j.AcceptanceCmd, acceptanceWord(j))

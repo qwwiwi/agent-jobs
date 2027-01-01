@@ -213,9 +213,9 @@ type Config struct {
 	// AcceptanceTimeoutMinutes is the time limit of a job's acceptance command (acceptance_cmd).
 	// 0 = DefaultAcceptanceTimeoutMinutes (15); at most CeilingAcceptanceTimeoutMinutes (60).
 	AcceptanceTimeoutMinutes int `json:"acceptance_timeout_minutes"`
-	// AcceptanceAllowed opts in to acceptance_cmd (default false: job_start and schedule_add refuse it,
-	// and the daemon and wrapper do not run it). Enabling requires a daemon restart; disabling on
-	// disk revokes it immediately. The command runs the job's code outside the guard.
+	// AcceptanceAllowed opts in to acceptance_cmd and affected checks (default false).
+	// Enabling requires a daemon restart; disabling on disk revokes it immediately.
+	// These commands run the job's code outside the guard.
 	AcceptanceAllowed bool `json:"acceptance_allowed"`
 	// GateTimeoutMinutes is the time limit of a gate's command (`agent-jobs gate run` inside a job
 	// without --timeout; a matching card's gate_timeout: wins). 0 = DefaultGateTimeoutMinutes (60); at

@@ -98,20 +98,25 @@ func processLimitNote(status string, res StreamResult) string {
 // A coder job that ended fast with no commits over its base carries suspiciousNote (#132).
 // A job whose claude had no login says so with what to do (NotLoggedInNote).
 // An owner-waits job ends the line with OwnerWaitsMarker.
-func DoneLine(j *store.Job, dirNote int64) string { return doneLine(j, dirNote, "", "", "") }
+func DoneLine(j *store.Job, dirNote int64) string { return doneLine(j, dirNote, "", "", "", "") }
 
 // doneLine is DoneLine with the cost text replaced by cost when it is not empty (an estimate), with
 // suspicious, when it is not empty, marking a fast empty coder job, and with uiNote, when it is not
 // empty, saying a ui: true job has a UI diff and no ui-check/ evidence.
-func doneLine(j *store.Job, dirNote int64, cost, suspicious, uiNote string) string {
+func doneLine(j *store.Job, dirNote int64, cost, suspicious, uiNote, affectedNote string) string {
 	if cost == "" {
 		cost = CostText(j.CostUSD, j.CostIsUnknown())
 		if j.CostIsUnknown() {
 			cost = "cost " + cost
 		}
 	}
-	line := fmt.Sprintf(doneLinePrefix+"%s %s %s · %d turns · %s · %dm",
-		Printable(j.ID, 64), RedactPrintable(j.Title, MaxTitleRunes), j.Status, j.Turns, cost, (j.DurationSec+30)/60)
+	line := doneLinePrefix + Printable(j.ID, 64)
+	if strings.HasPrefix(affectedNote, "affected checks not_run") {
+		line += " · " + affectedNote + " ·"
+		affectedNote = ""
+	}
+	line += fmt.Sprintf(" %s %s · %d turns · %s · %dm",
+		RedactPrintable(j.Title, MaxTitleRunes), j.Status, j.Turns, cost, (j.DurationSec+30)/60)
 	if j.ReasoningEffort != "" {
 		line += fmt.Sprintf(" · model %s · effort %s", Printable(j.Model, 64), j.ReasoningEffort)
 	}
@@ -137,6 +142,9 @@ func doneLine(j *store.Job, dirNote int64, cost, suspicious, uiNote string) stri
 	}
 	if n := acceptanceNote(j); n != "" {
 		line += " · " + n
+	}
+	if affectedNote != "" {
+		line += " · " + affectedNote
 	}
 	switch {
 	case dirNote > 0 && j.DirPartial:
@@ -298,7 +306,7 @@ func (m *Manager) DoneLineFor(j *store.Job) string {
 	if j.Runner == store.RunnerCodex {
 		cost = m.codexDoneCost(j, cost) // a codex job's token usage rides on the cost field
 	}
-	line := doneLine(j, m.Config().JobDirNoteBytes(), cost, m.suspiciousNote(j), m.uiEvidenceNote(j))
+	line := doneLine(j, m.Config().JobDirNoteBytes(), cost, m.suspiciousNote(j), m.uiEvidenceNote(j), m.affectedDoneNote(j))
 	// A job on a task whose upstream stopped being done while it ran says so (autostart.go).
 	if note := m.upstreamNote(j); note != "" {
 		line += " · " + note

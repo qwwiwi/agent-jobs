@@ -197,10 +197,10 @@ func (s *Store) ActiveSuccessors(id string) ([]*Job, error) {
   AND EXISTS (SELECT 1 FROM json_each(jobs.wait_for) sw WHERE sw.value=?) ORDER BY created_at,rowid`, id)
 }
 
-// SetParentBase freezes the parent's result for a queued job before its first claim. Resume keeps
-// that base, even if the parent is later run again. The caller validates the commit in the repository.
-func (s *Store) SetParentBase(id, parent, base, branch string) error {
-	return affected(s.db.Exec(`UPDATE jobs SET base_commit=?,base_branch=?,parent_base=?
-  WHERE id=? AND parent=? AND status='queued' AND parent_base='' AND EXISTS
-  (SELECT 1 FROM jobs p WHERE p.id=? AND p.status='succeeded')`, base, branch, base, id, parent, parent))
+// SetParentBase freezes the parent's result and its profile for a queued job. Before the first claim
+// it can also repair the pin for an already frozen base. The caller validates the commit and profile.
+func (s *Store) SetParentBase(j *Job, base, branch, affectedProfile string) error {
+	return affected(s.db.Exec(`UPDATE jobs SET base_commit=?,base_branch=?,parent_base=?,acceptance_cmd=?
+  WHERE id=? AND parent=? AND status='queued' AND (parent_base='' OR (attempt=0 AND parent_base=?)) AND EXISTS
+  (SELECT 1 FROM jobs p WHERE p.id=? AND p.status='succeeded')`, base, branch, base, acceptanceSpec(j.AcceptanceCmd, affectedProfile), j.ID, j.Parent, base, j.Parent))
 }

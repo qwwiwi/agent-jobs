@@ -315,24 +315,29 @@ func (m *Manager) pruneJob(j *store.Job, dryRun, tmpOnly bool) PruneJob {
 	return pj
 }
 
-// pruneTmp is the tmpOnly end of pruneJob: the temp dir entry goes the way every directory of a
-// pruned folder goes (pruneDecide, pruneRemove); an entry of that name that pruneDecide keeps (a
-// small text file the job put there) stays.
+// pruneTmp applies the short retention period to the job's temp directory and affected-check caches.
 func (m *Manager) pruneTmp(j *store.Job, dir string, dryRun bool, pj PruneJob) PruneJob {
-	p := filepath.Join(dir, JobTmpDir)
-	keep, _, err := pruneDecide(p, JobTmpDir, j)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
+	reason := fmt.Sprintf("temp dir of a job finished more than %s ago (job_tmp_retention_hours)", m.Config().JobTmpRetention())
+	for _, name := range []string{JobTmpDir, affectedHome} {
+		p := filepath.Join(dir, name)
+		keep, _, err := pruneDecide(p, name, j)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			pj.Error = err.Error()
+			return pj
+		}
+		if keep {
+			continue
+		}
+		stop, err := pruneRemove(&pj, p, reason, dryRun)
+		if err != nil {
 			pj.Error = err.Error()
 		}
-		return pj
-	}
-	if keep {
-		return pj
-	}
-	reason := fmt.Sprintf("temp dir of a job finished more than %s ago (job_tmp_retention_hours)", m.Config().JobTmpRetention())
-	if _, err := pruneRemove(&pj, p, reason, dryRun); err != nil {
-		pj.Error = err.Error()
+		if err != nil || stop {
+			return pj
+		}
 	}
 	return pj
 }

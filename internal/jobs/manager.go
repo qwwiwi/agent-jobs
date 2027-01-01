@@ -228,6 +228,8 @@ type StartRequest struct {
 	ScheduleID string
 	// AcceptanceCmd is a shell command the job must pass after claude exits 0 (fix and general jobs only).
 	AcceptanceCmd string
+	// Checks opts a repository fix or general job into affected checks.
+	Checks string
 	// OwnerWaits marks a job started at the owner's request: when its job-done line is delivered the
 	// orchestrator's Stop hook holds the session until owner_replied (or the record expires).
 	OwnerWaits bool
@@ -691,6 +693,14 @@ func (m *Manager) newJob(r StartRequest) (*store.Job, error) {
 	} else if r.Base != "" {
 		return nil, errors.New("base given without repo")
 	}
+	profileBase := base
+	if r.Parent != "" {
+		profileBase = "" // overlap admission owns the stack's base
+	}
+	affectedVersion, err := admitAffectedChecks(r.Checks, r.Kind, repo, profileBase, m.Config().AcceptanceAllowed)
+	if err != nil {
+		return nil, err
+	}
 	if r.Branch != "" {
 		if repo == "" {
 			return nil, errors.New("branch given without repo")
@@ -748,7 +758,7 @@ func (m *Manager) newJob(r StartRequest) (*store.Job, error) {
 		RepoPath: repo, BaseCommit: base, Status: store.StatusQueued, Model: model,
 		MaxTurns: turns, MaxBudgetUSD: budget, TimeoutMinutes: timeout, CreatedAt: now,
 		Complexity: r.Complexity, Runner: runner, Billing: billing, Provider: provider, ReasoningEffort: effort,
-		ScheduleID: r.ScheduleID, AcceptanceCmd: acceptance, OwnerWaits: r.OwnerWaits, Skills: selected,
+		ScheduleID: r.ScheduleID, AcceptanceCmd: acceptance, AffectedProfileVersion: affectedVersion, OwnerWaits: r.OwnerWaits, Skills: selected,
 		BaseBranch: branch, RequestedBranch: r.Branch, Covers: covers, CoverContract: cover, Gate: r.Gate, Size: size,
 		MilestoneID: r.Milestone, TaskKey: r.Task, SourceFiles: slices.Clone(r.Sources), Docs: slices.Clone(r.Docs),
 		Paths: r.Paths, OnOverlap: r.OnOverlap, Parent: r.Parent, Crew: crew,
@@ -1128,7 +1138,7 @@ func (m *Manager) launch(j *store.Job, token string) error {
 	var codexSandbox string // a codex job's `codex exec --sandbox` value
 	var codexNetwork bool   // a codex write job's network (CodexNetworkOverride)
 	launchCfg := m.Config()
-	if j.Runner == store.RunnerCodex || j.AcceptanceCmd != "" || j.Kind == KindJudge {
+	if j.Runner == store.RunnerCodex || j.AcceptanceCmd != "" || j.AffectedProfileVersion != "" || j.Kind == KindJudge {
 		launchCfg, err = m.authorizedLaunchConfig()
 		if err != nil {
 			return err
@@ -1136,6 +1146,9 @@ func (m *Manager) launch(j *store.Job, token string) error {
 	}
 	if j.AcceptanceCmd != "" && !launchCfg.AcceptanceAllowed {
 		return errors.New("acceptance_allowed is off in active daemon config or config.json; acceptance job not launched")
+	}
+	if j.AffectedProfileVersion != "" && !launchCfg.AcceptanceAllowed {
+		return errors.New("acceptance_allowed is off in active daemon config or config.json; affected checks job not launched")
 	}
 	if j.Kind == KindJudge && !launchCfg.AcceptanceAllowed {
 		// The judge's manifest-check step (F5) runs repository code the way acceptance_cmd does.
@@ -1202,9 +1215,15 @@ func (m *Manager) launch(j *store.Job, token string) error {
 			plan.wrapper = append(plan.wrapper, "--prepare")
 		}
 	}
+	if j.AffectedProfileVersion != "" {
+		pin := affectedSettings{Base: j.BaseCommit, Version: j.AffectedProfileVersion}
+		if err := writeJSON(filepath.Join(m.JobDir(j.ID), affectedSettingsFile), pin); err != nil {
+			return fmt.Errorf("write affected checks settings: %w", err)
+		}
+	}
 	if err := m.Store.SetLaunchAuthorization(j.ID, token, j.Attempt, store.LaunchAuthorization{
 		CodexWriteAllowed: j.Runner == store.RunnerCodex && launchCfg.CodexWriteAllowed,
-		AcceptanceAllowed: (j.AcceptanceCmd != "" || j.Kind == KindJudge) && launchCfg.AcceptanceAllowed,
+		AcceptanceAllowed: (j.AcceptanceCmd != "" || j.AffectedProfileVersion != "" || j.Kind == KindJudge) && launchCfg.AcceptanceAllowed,
 		CodexSandbox:      codexSandbox,
 		CodexNetwork:      codexNetwork,
 	}); err != nil {

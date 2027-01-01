@@ -198,15 +198,19 @@ func acceptanceNote(j *store.Job) string {
 func (m *Manager) verdict(j *store.Job, code int, res StreamResult, dir string) (string, string) {
 	status, msg := Verdict(code, res, dir)
 	status, msg = m.gateVerdict(j, status, msg, res)
-	if status != store.StatusSucceeded || j.AcceptanceCmd == "" {
-		return m.completedReportContract(j, status, msg, res, dir)
+	if status == store.StatusSucceeded && j.AcceptanceCmd != "" {
+		fresh, err := m.Store.Get(j.ID)
+		if err != nil {
+			return store.StatusFailed, acceptanceReasonPrefix + "result unreadable: " + Printable(err.Error(), 200)
+		}
+		if reason := AcceptanceFailure(fresh); reason != "" {
+			return store.StatusFailed, reason
+		}
 	}
-	fresh, err := m.Store.Get(j.ID)
-	if err != nil {
-		return store.StatusFailed, acceptanceReasonPrefix + "result unreadable: " + Printable(err.Error(), 200)
-	}
-	if reason := AcceptanceFailure(fresh); reason != "" {
-		return store.StatusFailed, reason
+	if status == store.StatusSucceeded && j.AffectedProfileVersion != "" {
+		if reason := affectedFailure(j, res); reason != "" {
+			return store.StatusFailed, reason
+		}
 	}
 	return m.completedReportContract(j, status, msg, res, dir)
 }
@@ -260,18 +264,12 @@ func (m *Manager) applyReportContract(j *store.Job, status, msg, note string) (s
 	return status, note
 }
 
-// wrapperAcceptance is what the wrapper needs to run a job's acceptance command.
 type wrapperAcceptance struct {
-	cmd     string
-	timeout time.Duration
-	st      *store.Store
-	id      string
-	// started and jobTimeout are the start of the attempt's clock (jobClockStart) and the job's timeout:
-	// they bound the step's wait for the gate lock (acceptanceLockWait).
-	started    time.Time
-	jobTimeout time.Duration
-	// gateSlots is config gate_max_parallel: the box slots the step's gate lock takes one of.
-	gateSlots int
+	dir, work, token string
+	st               *store.Store
+	job              *store.Job
+	log              *os.File
+	result           *StreamResult
 }
 
 // acceptanceLockWait bounds the acceptance step's wait for the box-wide gate lock by what the job has
@@ -290,149 +288,173 @@ func acceptanceLockWait(started time.Time, jobTimeout time.Duration, now time.Ti
 	return max(left, 0), true
 }
 
-// openAcceptance reads the job's acceptance command from <state>/jobs.db (jobDir = <state>/jobs/<id>)
-// and the acceptance timeout from config.json. Permission requires both the launching daemon's
-// authorization and the current disk opt-in. The returned store stays open for the result; close it.
-func openAcceptance(jobDir, token string) (*wrapperAcceptance, error) {
-	abs, err := filepath.Abs(jobDir)
+func (a *wrapperAcceptance) permission() (Config, error) {
+	auth, err := a.st.ReadLaunchAuthorization(a.job.ID, a.token)
+	if err != nil || !auth.AcceptanceAllowed {
+		return Config{}, errors.New("acceptance_allowed was not authorized by the launching daemon")
+	}
+	c, err := LoadConfig(filepath.Dir(filepath.Dir(a.dir)))
 	if err != nil {
-		return nil, err
-	}
-	state := filepath.Dir(filepath.Dir(abs))
-	st, err := store.Open(filepath.Join(state, "jobs.db"))
-	if err != nil {
-		return nil, err
-	}
-	j, err := st.Get(filepath.Base(abs))
-	if err != nil {
-		_ = st.Close()
-		return nil, err
-	}
-	a := &wrapperAcceptance{cmd: j.AcceptanceCmd, st: st, id: j.ID, jobTimeout: time.Duration(j.TimeoutMinutes) * time.Minute}
-	if j.StartedAt != nil {
-		// Read after the prepare phase, so its length is in the row: the wait counts from its end.
-		a.started = jobClockStart(j)
-	}
-	if a.cmd == "" {
-		return a, nil
-	}
-	auth, authErr := st.ReadLaunchAuthorization(j.ID, token)
-	if authErr != nil || !auth.AcceptanceAllowed {
-		_ = st.Close()
-		return nil, errors.New("acceptance_allowed was not authorized by the launching daemon; the acceptance command is not run")
-	}
-	c, err := LoadConfig(state)
-	if err != nil {
-		_ = st.Close()
-		return nil, fmt.Errorf("config (acceptance timeout): %w", err)
+		return Config{}, fmt.Errorf("cannot read acceptance_allowed from config.json: %w", err)
 	}
 	if !c.AcceptanceAllowed {
-		// Turned off after the job was queued: refuse (the job then fails as an acceptance that did not run).
-		_ = st.Close()
-		return nil, errors.New("acceptance_allowed is off in config.json; the acceptance command is not run")
+		return Config{}, errors.New("acceptance_allowed is off in config.json")
 	}
-	a.timeout = c.AcceptanceTimeout()
-	a.gateSlots = c.GateMaxParallelSlots()
-	return a, nil
+	return c, nil
 }
 
-// runAcceptanceStep runs the job's acceptance command, if it has one, then sweeps the session again and
-// records the result in the job row. It returns non-zero only when the wrapper must stop without
-// exit_code (a sweep marker could not be written). Any other failure leaves the result unrecorded,
-// which the daemon takes as an acceptance that did not run (fail closed).
-//
-// SIGTERM, SIGINT or SIGHUP while it runs (cancel, stop, the daemon's timeout) end the command's process
-// group (TERM, then KILL after acceptanceKillGrace) and the wrapper returns 128+SIGTERM without a
-// result or exit_code: the daemon is ending the job anyway.
-func runAcceptanceStep(jobDir, token string, log *os.File, result ...*StreamResult) int {
-	a, err := openAcceptance(jobDir, token)
+// runAcceptanceStep runs the explicit command first, followed by any affected checks.
+func runAcceptanceStep(jobDir, token string, st *store.Store, j *store.Job, log *os.File, result *StreamResult) int {
+	if j.AcceptanceCmd == "" && j.AffectedProfileVersion == "" {
+		return 0
+	}
+	dir, err := filepath.Abs(jobDir)
 	if err != nil {
-		fmt.Fprintln(log, "run-wrapper: acceptance:", err)
+		fmt.Fprintln(log, "run-wrapper: acceptance: not run:", err)
 		return 0
 	}
-	defer a.st.Close()
-	if a.cmd == "" {
-		return 0
-	}
-	// From here on a stop signal must not kill the wrapper before the command's group is gone.
+	a := wrapperAcceptance{dir: dir, work: filepath.Join(dir, "work"), token: token, st: st, job: j, log: log, result: result}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer stop()
-	// The acceptance command is a heavy step: it runs under the gate lock (#208; per repository and box
-	// slot since v0.8.2), with the other jobs' gates and acceptance steps and the main session's gates.
-	// The lock is taken before the start is recorded, so its wait counts neither against the acceptance
-	// timeout nor (gate-wait.json, credited by the daemon) against the job's own.
-	abs, err := filepath.Abs(jobDir)
-	if err != nil {
-		fmt.Fprintln(log, "run-wrapper: acceptance: not run:", err)
-		return 0
+	if j.AcceptanceCmd != "" {
+		passed, rc := a.runExplicit(ctx)
+		if rc != 0 {
+			return rc
+		}
+		if !passed {
+			if j.AffectedProfileVersion != "" {
+				a.newChecks().setUnavailable("acceptance command did not pass")
+			}
+			return 0
+		}
 	}
-	wait, jobBound := acceptanceLockWait(a.started, a.jobTimeout, time.Now())
-	work := filepath.Join(abs, "work")
-	lease, err := acquireGateLock(ctx, gateLockReq{path: GateLockPath(), wait: wait, job: a.id,
-		detail: " in " + work + ": acceptance " + Printable(a.cmd, 200), notes: log,
-		waits: newGateWaitRecorder(abs), repo: gateRepoKey(work), slots: a.gateSlots})
-	if err != nil {
-		if ctx.Err() != nil {
-			fmt.Fprintln(log, "run-wrapper: stopped by a signal while the acceptance command waited for the gate lock")
+	if j.AffectedProfileVersion != "" {
+		rc := a.runChecks(ctx)
+		if rc == 0 && ctx.Err() != nil {
 			return 128 + int(syscall.SIGTERM)
 		}
-		if jobBound {
-			err = fmt.Errorf("%w; the wait was cut to %s by the job's time (timeout %s, credited lock wait at most as much)",
-				err, wait.Round(time.Second), a.jobTimeout)
-		}
-		// No result recorded: the daemon fails the job as an acceptance that did not run.
-		fmt.Fprintln(log, "run-wrapper: acceptance: not run:", err)
-		return 0
-	}
-	// The lock is not reentrant: a gate inside the acceptance command (`agent-jobs gate run` in a check
-	// script) is unsupported, it waits for this lock within its bound and times out without running.
-	defer lease.release()
-	if lease.waited > 0 {
-		fmt.Fprintf(log, "run-wrapper: acceptance: waited %s for the gate lock (not counted against the acceptance timeout)\n",
-			lease.waited.Round(time.Second))
-	}
-	now := time.Now()
-	if err := a.st.SetAcceptanceStarted(a.id, token, now, acceptanceDeadline(now, a.timeout)); err != nil {
-		// ErrImmutable: the daemon already decided to time the job out (or it no longer runs).
-		fmt.Fprintln(log, "run-wrapper: acceptance: record start (not run):", err)
-		return 0
-	}
-	onStart := func(pgid int) {
-		if err := a.st.SetAcceptancePGID(a.id, token, pgid); err != nil {
-			fmt.Fprintln(log, "run-wrapper: acceptance: record process group:", err)
-		}
-	}
-	exit, dur := runAcceptance(ctx, jobDir, a.cmd, a.timeout, log, onStart)
-	if exit == acceptanceSignalled {
-		fmt.Fprintln(log, "run-wrapper: stopped by a signal during the acceptance command; its process group is ended")
-		return 128 + int(syscall.SIGTERM)
-	}
-	sw := sweepJob(jobDir, log, false)
-	if sw.Signalled > 0 {
-		fmt.Fprintf(log, "run-wrapper: ended %d leftover process(es) of the acceptance command\n", sw.Signalled)
-	}
-	if sw.Incomplete() {
-		if len(result) > 0 {
-			result[0].SweepFailure = sweepResultFailure(sw)
-		}
-		fmt.Fprintf(log, "run-wrapper: sweep after acceptance incomplete: survivors %v, error: %v\n", sw.Survivors, sw.Err)
-		if err := writeSweepMarker(jobDir, sw); err != nil {
-			fmt.Fprintln(log, "run-wrapper: write sweep marker:", err)
-			return 2
-		}
-	}
-	if err := a.st.SetAcceptanceResult(a.id, token, exit, int(dur.Round(time.Second).Seconds())); err != nil {
-		fmt.Fprintln(log, "run-wrapper: acceptance: record result:", err)
-	} else {
-		// The reviewer's artifact (G09). Best effort: the result above is the one the daemon trusts, a
-		// failed write here only costs the reviewer the head.
-		head, _ := gateCommit(work, "HEAD^{commit}")
-		if err := recordGateAcceptance(abs, GateResultAcceptance{Head: head, Command: a.cmd, Exit: exit,
-			DurationSec: int(dur.Round(time.Second).Seconds()), At: now.UTC().Format(time.RFC3339)}); err != nil {
-			fmt.Fprintln(log, "run-wrapper: acceptance: record gate result:", err)
-		}
+		return rc
 	}
 	return 0
+}
+
+func (a *wrapperAcceptance) runExplicit(ctx context.Context) (bool, int) {
+	cfg, err := a.permission()
+	if err != nil {
+		fmt.Fprintln(a.log, "run-wrapper: acceptance: not run:", err)
+		return false, 0
+	}
+	timeout := cfg.AcceptanceTimeout()
+	var exit int
+	var dur time.Duration
+	var start time.Time
+	reason, rc := a.run(ctx, cfg, "", timeout, true, func(now time.Time, onStart func(int)) {
+		start = now
+		exit, dur = runAcceptance(ctx, a.dir, a.job.AcceptanceCmd, timeout, a.log, onStart)
+	})
+	if rc != 0 || reason != "" {
+		return false, rc
+	}
+	seconds := int(dur.Round(time.Second).Seconds())
+	if err := a.st.SetAcceptanceResult(a.job.ID, a.token, exit, seconds); err != nil {
+		fmt.Fprintln(a.log, "run-wrapper: acceptance: record result:", err)
+		return false, 0
+	}
+	// The reviewer's artifact is best effort. The daemon trusts the stored result.
+	head, _ := gateCommit(a.work, "HEAD^{commit}")
+	if err := recordGateAcceptance(a.dir, GateResultAcceptance{Head: head, Command: a.job.AcceptanceCmd, Exit: exit,
+		DurationSec: seconds, At: start.UTC().Format(time.RFC3339)}); err != nil {
+		fmt.Fprintln(a.log, "run-wrapper: acceptance: record gate result:", err)
+	}
+	return exit == 0 && a.result.SweepFailure == "", 0
+}
+
+func (a *wrapperAcceptance) lockWait(now time.Time) (time.Duration, bool) {
+	started := time.Time{}
+	if a.job.StartedAt != nil {
+		started = jobClockStart(a.job)
+	}
+	return acceptanceLockWait(started, time.Duration(a.job.TimeoutMinutes)*time.Minute, now)
+}
+
+// run owns the gate, deadline and containment for either type of post-runner command.
+// A blank check name identifies the explicit acceptance command.
+func (a *wrapperAcceptance) run(ctx context.Context, cfg Config, check string, timeout time.Duration, heavy bool,
+	command func(time.Time, func(int))) (reason string, wrapperExit int) {
+	label := "acceptance"
+	detail := label + " " + Printable(a.job.AcceptanceCmd, 200)
+	if check != "" {
+		label = "affected check " + check
+		detail = label
+	}
+	notRun := func(err error) (string, int) {
+		detail := RedactPrintable(err.Error(), 0)
+		fmt.Fprintf(a.log, "run-wrapper: %s: not run: %s\n", label, detail)
+		return Printable(detail, 240), 0
+	}
+	if heavy {
+		jobTimeout := time.Duration(a.job.TimeoutMinutes) * time.Minute
+		wait, jobBound := a.lockWait(time.Now())
+		lease, err := acquireGateLock(ctx, gateLockReq{path: GateLockPath(), wait: wait, job: a.job.ID,
+			detail: " in " + a.work + ": " + detail, notes: a.log,
+			waits: newGateWaitRecorder(a.dir), repo: gateRepoKey(a.work), slots: cfg.GateMaxParallelSlots()})
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", 128 + int(syscall.SIGTERM)
+			}
+			if jobBound {
+				err = fmt.Errorf("%w; the wait was cut to %s by the job's time (timeout %s, credited lock wait at most as much)",
+					err, wait.Round(time.Second), jobTimeout)
+			}
+			return notRun(err)
+		}
+		defer lease.release()
+		if lease.waited > 0 {
+			fmt.Fprintf(a.log, "run-wrapper: %s: waited %s for the gate lock (not counted against the command timeout)\n",
+				label, lease.waited.Round(time.Second))
+		}
+	}
+	if ctx.Err() != nil {
+		return "", 128 + int(syscall.SIGTERM)
+	}
+	// Recheck after the gate wait and before checking worktree status or running any code.
+	if _, err := a.permission(); err != nil {
+		return notRun(err)
+	}
+	now := time.Now()
+	var start *time.Time
+	if check == "" {
+		start = &now
+	}
+	if err := a.st.SetAcceptanceDeadline(a.job.ID, a.token, start, acceptanceDeadline(now, timeout)); err != nil {
+		return notRun(fmt.Errorf("could not record the command deadline: %w", err))
+	}
+	command(now, func(pgid int) {
+		if err := a.st.SetAcceptancePGID(a.job.ID, a.token, pgid); err != nil {
+			fmt.Fprintf(a.log, "run-wrapper: %s: record process group: %v\n", label, err)
+		}
+	})
+	if ctx.Err() != nil {
+		fmt.Fprintf(a.log, "run-wrapper: stopped by a signal during %s; its process group is ended\n", label)
+		return "", 128 + int(syscall.SIGTERM)
+	}
+	sw := sweepJob(a.dir, a.log, false)
+	if sw.Signalled > 0 {
+		fmt.Fprintf(a.log, "run-wrapper: ended %d leftover process(es) of %s\n", sw.Signalled, label)
+	}
+	if sw.Incomplete() {
+		a.result.SweepFailure = sweepResultFailure(sw)
+		fmt.Fprintf(a.log, "run-wrapper: sweep after %s incomplete: survivors %v, error: %v\n", label, sw.Survivors, sw.Err)
+		if err := writeSweepMarker(a.dir, sw); err != nil {
+			fmt.Fprintln(a.log, "run-wrapper: write sweep marker:", err)
+			return "", 2
+		}
+	} else if check != "" {
+		if err := a.st.SetAcceptancePGID(a.job.ID, a.token, 0); err != nil {
+			fmt.Fprintf(a.log, "run-wrapper: %s: clear process group: %v\n", label, err)
+		}
+	}
+	return "", 0
 }
 
 // runAcceptance runs cmd with /bin/sh -c in <jobDir>/work, in a process group of its own (onStart,
@@ -510,13 +532,18 @@ func runContainedCmd(parent context.Context, jobDir, dir, home, cmdline string, 
 // it could not start). The acceptance command, the manifest-check step and the prepare step run through it.
 func runShellGroup(parent context.Context, dir string, env []string, cmdline string, timeout time.Duration, out io.Writer,
 	log io.Writer, onStart func(pgid int)) int {
+	return runCommandGroup(parent, dir, env, []string{"/bin/sh", "-c", cmdline}, timeout, out, log, onStart)
+}
+
+func runCommandGroup(parent context.Context, dir string, env, argv []string, timeout time.Duration, out, log io.Writer,
+	onStart func(pgid int)) int {
 	var err error
 	if parent.Err() != nil {
 		return acceptanceSignalled
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", cmdline)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdout, cmd.Stderr = out, out
@@ -573,7 +600,7 @@ func acceptanceEnv(jobDir string, env []string) ([]string, error) {
 // acceptanceEnvAt is acceptanceEnv with HOME at home (an absolute path in the job dir).
 func acceptanceEnvAt(jobDir, home string, env []string) ([]string, error) {
 	// Fresh for every run: nothing a previous run or the job planted there (an rc file) is picked up.
-	if err := os.RemoveAll(home); err != nil {
+	if err := removeTree(home); err != nil {
 		return nil, fmt.Errorf("reset %s: %w", filepath.Base(home), err)
 	}
 	if err := os.MkdirAll(filepath.Join(home, "tmp"), 0o700); err != nil {

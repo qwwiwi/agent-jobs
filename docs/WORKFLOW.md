@@ -25,6 +25,7 @@ A job is started with `job_start` (MCP) or `agent-jobs start` (CLI). Give it:
 - `kind`: `fix`, `review`, `research` or `general`. The kind adds its checklist to the brief, and only `research` gets web tools;
 - `model` **or** `complexity` (`light` / `normal` / `hard`). One of them is required; with neither the job is rejected. There is no default and no classifier: you decide;
 - `repo` (absolute path) and `base` (the ref to start from, default `HEAD`). The job works in its own worktree detached at that commit. Omit `repo` for an empty work dir;
+- `checks: "affected"` optionally runs [affected checks](GUIDE.md#limits) for a repository fix or general job before the report and again on its result commit.
 - `brief`: written for a stranger. A job has none of your conversation; state the goal, the boundaries, what counts as done and what not to touch;
 - limits only when the defaults (80 turns, 200 for fix and general / $10 / 45 min) do not fit; above the ceilings (200 / $50 / 180 min) the call is rejected, not clamped.
 

@@ -147,8 +147,8 @@ func TestWrapperRejectsUntrustedLaunchAuthorization(t *testing.T) {
 						}
 					}
 				}
-				if a, err := openAcceptance(m.JobDir(j.ID), j.LaunchToken); err == nil {
-					_ = a.st.Close()
+				a := wrapperAcceptance{dir: m.JobDir(j.ID), st: m.Store, job: j, token: j.LaunchToken}
+				if _, err := a.permission(); err == nil {
 					t.Fatal("acceptance accepted untrusted authorization")
 				}
 				bin, args := m.Cfg.claudeBin(), ClaudeArgs(j, m.JobDir(j.ID))

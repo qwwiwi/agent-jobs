@@ -1147,6 +1147,9 @@ func (m *Manager) prepareResume(j *store.Job, token string, codex *codexLaunch) 
 	}
 	update := m.resumeMessage(j)
 	resumed := update
+	if j.AffectedProfileVersion != "" {
+		resumed += "\n\n" + affectedPromptLine
+	}
 	if section := m.priorResults(j, prior); section != "" {
 		resumed += "\nThe prior results, read again for this attempt (prior/ was rewritten from the same read):\n\n" + section
 	}

@@ -8,9 +8,8 @@ import (
 
 // The gate runner inside a job (#208, owner 2026-11-07): `agent-jobs gate run [gate flags] -- CMD...`
 // runs CMD under the box-wide gate lock, so the heavy steps of jobs (test suites, type checks, builds)
-// never overlap. It is the one agent-jobs form a job runs besides its own MCP server, and it is read as a
-// wrapper (split): CMD is the real program and every rule checks it as if it ran directly, so a gate is
-// never a way around the guard. What the prefix itself must be (checkGatePrefix):
+// never overlap. The guard reads it as a wrapper (split): CMD is the real program and every rule
+// checks it as if it ran directly. What the prefix itself must be (checkGatePrefix):
 //   - exactly `gate run`, then only the gate flags (--head, --repo, --timeout, --lock-wait; one or two
 //     dashes, the value attached with = or as the next word), then `--`; anything else is not a gate
 //     and stays refused as agent-jobs (checkSelf);

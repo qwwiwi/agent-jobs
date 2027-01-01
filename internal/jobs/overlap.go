@@ -76,13 +76,20 @@ func (m *Manager) overlapAdmission(j *store.Job) store.JobAdmission {
 			}
 			switch parent.Status {
 			case store.StatusQueued, store.StatusRunning, store.StatusStopped:
-				j.BaseCommit, j.BaseBranch = parent.BaseCommit, parent.BaseBranch
+				j.BaseCommit, j.ParentBase, j.BaseBranch = parent.BaseCommit, "", parent.BaseBranch
+				if j.AffectedProfileVersion != "" {
+					j.AffectedProfileVersion = affectedPendingProfile
+				}
 			case store.StatusSucceeded:
 				base, err := m.parentResult(parent)
 				if err != nil {
 					return err
 				}
-				j.BaseCommit, j.ParentBase, j.BaseBranch = base, base, parent.BaseBranch
+				version, err := affectedProfileAt(j, base)
+				if err != nil {
+					return err
+				}
+				j.BaseCommit, j.ParentBase, j.BaseBranch, j.AffectedProfileVersion = base, base, parent.BaseBranch, version
 			default:
 				return fmt.Errorf("parent %s is %s: stack refused", parent.ID, parent.Status)
 			}
@@ -115,6 +122,14 @@ func (m *Manager) overlapAdmission(j *store.Job) store.JobAdmission {
 	}
 }
 
+func affectedProfileAt(j *store.Job, base string) (string, error) {
+	if j.AffectedProfileVersion == "" {
+		return "", nil
+	}
+	_, version, err := loadAffectedProfile(j.RepoPath, base)
+	return version, err
+}
+
 func (m *Manager) parentResult(parent *store.Job) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), MergeCheckTimeout)
 	defer cancel()
@@ -145,15 +160,26 @@ func (m *Manager) jobDependencies(j *store.Job, resolve bool) (wait, cancel stri
 		case store.StatusQueued, store.StatusRunning, store.StatusStopped:
 			waiting = append(waiting, "parent "+parent.ID+" ("+parent.Status+m.heldNote(parent)+")")
 		case store.StatusSucceeded:
-			if resolve && j.ParentBase == "" {
-				base, err := m.parentResult(parent)
+			if resolve && (j.ParentBase == "" || (j.Attempt == 0 && j.AffectedProfileVersion != "")) {
+				base, branch := j.ParentBase, j.BaseBranch
+				if base == "" {
+					base, err = m.parentResult(parent)
+					if err != nil {
+						return "", "parent result unavailable: " + err.Error(), nil
+					}
+					branch = parent.BaseBranch
+				}
+				version, err := affectedProfileAt(j, base)
 				if err != nil {
-					return "", "parent result unavailable: " + err.Error(), nil
+					return "", "parent result affected checks: " + err.Error(), nil
 				}
-				if err := m.Store.SetParentBase(j.ID, parent.ID, base, parent.BaseBranch); err != nil {
-					return "", "", err
+				// Rows queued by an older daemon can have a frozen parent base with the wrong profile.
+				if j.ParentBase != base || j.AffectedProfileVersion != version {
+					if err := m.Store.SetParentBase(j, base, branch, version); err != nil {
+						return "", "", err
+					}
+					j.BaseCommit, j.ParentBase, j.BaseBranch, j.AffectedProfileVersion = base, base, branch, version
 				}
-				j.BaseCommit, j.ParentBase, j.BaseBranch = base, base, parent.BaseBranch
 			}
 		default:
 			return "", fmt.Sprintf("parent %s is %s: stack refused", parent.ID, parent.Status), nil

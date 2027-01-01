@@ -138,6 +138,8 @@ type Job struct {
 	ScopePending bool
 	// AcceptanceCmd is the orchestrator's shell command a job must pass after claude exits 0 (empty = none).
 	AcceptanceCmd string
+	// AffectedProfileVersion pins the hash of the job base commit's affected checks profile.
+	AffectedProfileVersion string
 	// AcceptanceStartedAt is when the wrapper started the acceptance command of the current attempt
 	// (the daemon then allows it the acceptance timeout on top of the job's), nil before.
 	AcceptanceStartedAt *time.Time
@@ -146,11 +148,10 @@ type Job struct {
 	AcceptanceExit *int
 	// AcceptanceDurationSec is how long the acceptance command ran.
 	AcceptanceDurationSec int
-	// AcceptanceDeadline is the daemon's deadline for the job once its acceptance command started: the
-	// wrapper records it with the start, from the acceptance timeout it applies (nil before).
+	// AcceptanceDeadline is the daemon's deadline during post-runner acceptance or affected checks.
 	AcceptanceDeadline *time.Time
-	// AcceptancePGID is the process group of the running acceptance command (0 when none runs); cancel,
-	// stop and timeout kill it along with the wrapper.
+	// AcceptancePGID is the process group of a running post-runner command (0 when none runs).
+	// Cancel, stop and timeout kill it along with the wrapper.
 	AcceptancePGID int
 	// TimedOutAt is when the daemon decided to time the running attempt out (nil before). Set by
 	// ClaimTimeout; once set, the acceptance command can no longer start.
@@ -1015,6 +1016,17 @@ func (s *Store) CountCodexSince(agent string, since time.Time) (int, error) {
 // insertMarks are the placeholders of one jobs row (one per column of cols).
 var insertMarks = strings.TrimSuffix(strings.Repeat("?,", strings.Count(cols, ",")+1), ",")
 
+// A plain acceptance command is one line. The multi-line representation also
+// holds the pinned profile. An older wrapper would exit 125 if it ran this as shell.
+const affectedAcceptancePrefix = "exit 125\n"
+
+func acceptanceSpec(command, profile string) string {
+	if profile == "" {
+		return command
+	}
+	return affectedAcceptancePrefix + profile + "\n" + command
+}
+
 // insertArgs are the values of j for cols; empty Runner / Billing get their defaults.
 func insertArgs(j *Job) []any {
 	if j.Runner == "" {
@@ -1030,7 +1042,7 @@ func insertArgs(j *Job) []any {
 		j.Complexity, j.Runner, j.OwnerWaits, j.ResumedFrom, j.ScheduleID, j.Billing, j.SessionID, j.Attempt,
 		j.RunMode, j.PendingContext, j.CostUnknown, j.SessionDigest, j.ScopeUnit, j.ScopePending, j.ReasoningEffort,
 		JoinNames(j.Skills), JoinNames(j.SkillsDelivered), j.SkillsNote, j.SkillsManifest,
-		j.AcceptanceCmd, ts(j.AcceptanceStartedAt), j.AcceptanceExit, j.AcceptanceDurationSec, ts(j.AcceptanceDeadline),
+		acceptanceSpec(j.AcceptanceCmd, j.AffectedProfileVersion), ts(j.AcceptanceStartedAt), j.AcceptanceExit, j.AcceptanceDurationSec, ts(j.AcceptanceDeadline),
 		j.AcceptancePGID, ts(j.TimedOutAt), j.PGIDSpawned, j.DirBytes, j.DirTmpBytes, j.DirPartial,
 		j.Outcome, j.OutcomeNote, ts(j.OutcomeAt), j.BaseBranch, j.MergeNote, JoinNames(j.Covers), coverContractJSON(j.CoverContract), gateInputJSON(j.Gate), j.Size,
 		nullID(j.MilestoneID), j.TaskKey, JoinNames(j.Sources), j.CostEstimateUSD, j.Provider, sourceFilesJSON(j.SourceFiles),
@@ -1072,7 +1084,7 @@ func scanJob(r scanner) (*Job, error) {
 	var created int64
 	var started, finished, notified, cleaned, accStarted, accExit, accDeadline, timedOut, outcomeAt sql.NullInt64
 	var startWaitSince, prepareDeadline sql.NullInt64
-	var skills, delivered, covers, coverContract, gate, sources, sourceFiles, paths, overlaps, waitFor, crew, reviewBlocking, docs string
+	var skills, delivered, covers, coverContract, gate, sources, sourceFiles, paths, overlaps, waitFor, crew, reviewBlocking, docs, acceptance string
 	var milestone sql.NullInt64
 	var estimate sql.NullFloat64
 	err := r.Scan(&j.ID, &j.Agent, &j.Title, &j.Kind, &j.Brief, &j.RepoPath, &j.BaseCommit, &j.Status,
@@ -1081,7 +1093,7 @@ func scanJob(r scanner) (*Job, error) {
 		&j.Complexity, &j.Runner, &j.OwnerWaits, &j.ResumedFrom, &j.ScheduleID, &j.Billing, &j.SessionID, &j.Attempt,
 		&j.RunMode, &j.PendingContext, &j.CostUnknown, &j.SessionDigest, &j.ScopeUnit, &j.ScopePending, &j.ReasoningEffort,
 		&skills, &delivered, &j.SkillsNote, &j.SkillsManifest,
-		&j.AcceptanceCmd, &accStarted, &accExit, &j.AcceptanceDurationSec, &accDeadline, &j.AcceptancePGID, &timedOut,
+		&acceptance, &accStarted, &accExit, &j.AcceptanceDurationSec, &accDeadline, &j.AcceptancePGID, &timedOut,
 		&j.PGIDSpawned, &j.DirBytes, &j.DirTmpBytes, &j.DirPartial,
 		&j.Outcome, &j.OutcomeNote, &outcomeAt, &j.BaseBranch, &j.MergeNote, &covers, &coverContract, &gate, &j.Size,
 		&milestone, &j.TaskKey, &sources, &estimate, &j.Provider, &sourceFiles,
@@ -1092,6 +1104,14 @@ func scanJob(r scanner) (*Job, error) {
 		&j.StartWait, &startWaitSince, &prepareDeadline, &j.PrepareSec)
 	if err != nil {
 		return nil, err
+	}
+	j.AcceptanceCmd = acceptance
+	if spec, ok := strings.CutPrefix(acceptance, affectedAcceptancePrefix); ok {
+		version, command, ok := strings.Cut(spec, "\n")
+		if !ok || version == "" {
+			return nil, fmt.Errorf("job %s: invalid affected acceptance settings", j.ID)
+		}
+		j.AcceptanceCmd, j.AffectedProfileVersion = command, version
 	}
 	j.StartWaitSince, j.PrepareDeadline = convTS(startWaitSince), convTS(prepareDeadline)
 	if err := json.Unmarshal([]byte(sourceFiles), &j.SourceFiles); err != nil {
@@ -1584,13 +1604,18 @@ func (s *Store) UnclaimWaiting(id, token, startWait string, since *time.Time) er
 		startWait, ts(since), id, token))
 }
 
-// SetAcceptanceStarted records, for the running launch that owns the job, that its acceptance command
-// starts now and the deadline the daemon must then allow the job. It is the acceptance side of the
-// timeout race: it fails (ErrImmutable) once ClaimTimeout has decided to time the attempt out, and a
-// claim after it sees the recorded deadline. SQLite serializes the two updates, so exactly one wins.
+// SetAcceptanceStarted records the explicit acceptance command's start and deadline.
 func (s *Store) SetAcceptanceStarted(id, token string, now, deadline time.Time) error {
-	return affected(s.db.Exec(`UPDATE jobs SET acceptance_started_at=?, acceptance_deadline=? WHERE id=? AND
-		status='running' AND launch_token=? AND timed_out_at IS NULL`, now.Unix(), deadline.Unix(), id, token))
+	return s.SetAcceptanceDeadline(id, token, &now, deadline)
+}
+
+// SetAcceptanceDeadline sets the deadline for a post-runner command. A nil start
+// preserves the explicit acceptance command's start time. The update fails if
+// ClaimTimeout already claimed the attempt.
+func (s *Store) SetAcceptanceDeadline(id, token string, start *time.Time, deadline time.Time) error {
+	return affected(s.db.Exec(`UPDATE jobs SET acceptance_started_at=COALESCE(?,acceptance_started_at), acceptance_deadline=?
+		WHERE id=? AND status='running' AND launch_token=? AND launch_token!='' AND timed_out_at IS NULL`,
+		ts(start), deadline.Unix(), id, token))
 }
 
 // SetAcceptancePGID records the process group of the running acceptance command (0 = it ended).

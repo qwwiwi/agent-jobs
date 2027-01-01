@@ -2496,8 +2496,12 @@ func sedScriptArgs(argv []string) map[int]bool {
 // inside sh -c, eval or a substitution) is rejected unless it is exactly `agent-jobs mcp --role job` or
 // the gate runner `agent-jobs gate run [gate flags] -- CMD` (gaterun.go: split strips that prefix, so
 // argv here is CMD, checked by every rule as if it ran directly); as an argument of another program it
-// is caught by the indirect scan in unverifiable.
+// is caught by the indirect scan in unverifiable. The advisory checks command must occupy the
+// entire Bash call and use the installed command's bare name.
 func checkSelf(scripts []*script, cmd string, cfg Config) string {
+	if strings.TrimSpace(cmd) == "agent-jobs checks run" {
+		return ""
+	}
 	var sawCD *bool
 	return eachCmd(scripts, func(c *simpleCmd, argv []string) string {
 		if v := split(c.words); len(v.gates) > 0 {
@@ -2511,8 +2515,8 @@ func checkSelf(scripts []*script, cmd string, cfg Config) string {
 		}
 		if len(argv) > 0 && isSelf(progName(argv[0])) && !jobRoleMCP(argv[1:]) {
 			return "blocked by guard: `" + base(argv[0]) + "` controls jobs. A job never starts, cancels or manages jobs " +
-				"(no nested jobs); only the orchestrator does. The one form a job runs is the gate runner " + gateForm +
-				", which serializes heavy steps."
+				"(no nested jobs); only the orchestrator does. Run advisory checks with exactly `agent-jobs checks run`, " +
+				"or use the gate runner " + gateForm + " to serialize heavy steps."
 		}
 		return ""
 	})

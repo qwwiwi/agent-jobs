@@ -337,3 +337,14 @@ func TestLifecycleHoldTable(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneTmpRemovesAffectedHome(t *testing.T) {
+	m := newManager(t)
+	dir := tmpJob(t, m, "affected", store.StatusSucceeded, 3*time.Hour, nil)
+	cache := filepath.Join(dir, "affected-home", ".cache", "build")
+	writeFile(t, cache, []byte("cache"), 0o600)
+	rep, err := m.PruneTmpContext(context.Background(), false)
+	if err != nil || exists(cache) || !exists(filepath.Join(dir, "report.md")) {
+		t.Fatalf("temporary retention left the affected cache or removed the report: %+v, %v", rep, err)
+	}
+}

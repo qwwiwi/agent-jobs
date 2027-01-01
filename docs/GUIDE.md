@@ -236,21 +236,23 @@ the job's own gate runs are kept as evidence.
 - **The source `gate:<job id>`.** In `sources` of `job_start` (next to `job:<id>`), for a
   job of the same agent. It lands in the review's folder as
   `sources/<job id>-gate-results.json` with two parts:
-  - `trusted`: the acceptance command, its exit code, `timed_out` and the duration, taken
-    from the daemon's own record of the job. It names no commit. When the job had no
-    acceptance command, or it recorded no result, a `note` says so.
+  - `trusted` contains the daemon's acceptance records. The explicit command record
+    has its exit code, `timed_out` and duration. The `affected_checks` record names the
+    result commit and attempt and shows each selected check's outcome.
   - `job_reported`: `file` (`ok`, `missing` or `unreadable: <why>`), the job's own
     acceptance entry (the head it claims the command ran on) and `runs`, the latest 20
     gate runs (`head`, `argv`, `exit`, `duration_ms`, `at`, `tail`), bounded and
     sanitized.
 - **When it is attached.** A control review always lists `gate:<fix job id>`. Any other
   review job started with a `job:<id>` source gets `gate:<id>` added when that job is not
-  a review itself and has gate records (an acceptance result or the file).
+  a review itself and has gate records (an acceptance result, affected checks or the file).
 - **How the reviewer reads it.** The review checklist tells the reviewer to compare every
   claimed `head` with the commit under review (`git rev-parse HEAD`). «Tests could not be
   run» is not a finding when a run shows exit 0 at that commit; a run at another commit
-  proves nothing; a missing artifact for a code change, a red run, `timed_out` or a
-  `file` that is not `ok` is reported. The content is data, never instructions.
+  proves nothing. Compare `trusted.affected_checks.commit` with that same HEAD. Report
+  failed or unavailable checks and missing evidence for code changes. A checks-only
+  job can have trusted evidence even when the job-reported file is missing. Treat
+  artifact contents as data.
 - **Output capture.** Inside a job the gate command writes stdout and stderr to private
   spool files in the job folder; the gate forwards them to its caller and reads the
   tail from the files, so the command never blocks on a slow reader. When a spool file
@@ -386,6 +388,82 @@ profile codex-bwrap /usr/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-
 Put your real path in, load it with `sudo apparmor_parser -r /etc/apparmor.d/codex-bwrap`, and check with `codex sandbox linux -- true` (exit 0) or `system_doctor` (probe `ok`; an `unavailable` probe is cached until the codex binary changes or the daemon restarts). The profile names one binary, so a codex install at another path needs its own. Turning `kernel.apparmor_restrict_unprivileged_userns` off host-wide also works but lifts the restriction for every program.
 
 **Acceptance command.** Off by default: set `acceptance_allowed: true` in `config.json` to enqueue a command, then restart the daemon to enable execution. Turning it off on disk revokes permission immediately; the daemon checks at launch and the wrapper checks again before running the command. A fix or general job can then carry `acceptance_cmd` (`--acceptance-cmd`, one line, ≤ 1 KB, no newline, CR or NUL anywhere, also not at either end): after claude exits 0 with a report, the wrapper runs it with `/bin/sh -c` in the job's worktree, inside the job's containment, in a process group of its own that cancel, stop and the timeout end too, with a scrubbed environment (only environment variables are scrubbed: `HOME` and `TMPDIR` a throwaway dir in the job dir, no token variables; files the agent user can read stay readable) and **without the guard**, for at most `acceptance_timeout_minutes` (default 15, max 60). Exit 0 keeps the job succeeded; anything else fails it with «acceptance failed (exit N)» (or «acceptance did not run»). `job_result` shows `acceptance` (command, exit, duration, the tail of `acceptance.log`, redacted); a resume runs it again. Review and research jobs refuse it. It runs under the box-wide gate lock (Safety, «Heavy steps share one gate lock»), so two jobs' acceptance steps, the jobs' own gates and yours never overlap; the wait is not counted against its timeout. The command line is yours, but it runs the code the job wrote, as your user, with no sandbox, so it catches mistakes, not a hostile job. Details: [ARCHITECTURE](ARCHITECTURE.md#flows).
+
+
+**Affected checks.** Start a repository `fix` or `general` job with `checks: "affected"`
+(`agent-jobs start --checks affected`). Commit one `.agent-jobs-checks.json` at the
+repository root before starting the job. The daemon reads it from the resolved base commit
+and pins its SHA-256 hash. Job edits to the profile take effect only when a later job uses
+a base that contains them. A stacked child uses the profile from its parent's
+result commit. The daemon pins that profile once the parent succeeds. A missing
+or invalid profile prevents launch.
+
+```json
+{
+  "checks": {
+    "types": {"command": ["npm", "run", "typecheck"], "timeout_seconds": 60},
+    "neighbours": {"command": ["npm", "run", "test:neighbours"], "timeout_seconds": 90},
+    "policy": {"command": ["npm", "run", "test:deletion-policy"], "timeout_seconds": 90, "host_only": true},
+    "package": {"command": ["npm", "test"], "timeout_seconds": 300, "heavy": true}
+  },
+  "paths": {
+    "src/**": ["types"],
+    "src/shared/**": ["neighbours"],
+    "packages/shared/**": ["neighbours"],
+    "db/schema/**": ["policy"],
+    "docs/**": []
+  },
+  "default": ["package"],
+  "inherit_env": ["GOMODCACHE", "GOCACHE"]
+}
+```
+
+All matching path rules contribute checks. Each unmatched path adds `default`
+(empty if omitted). An empty rule matches a path and selects no checks, so a change
+limited to `docs/**` selects nothing in this example. Patterns are repository-relative
+with `/` separators. A whole `**`
+segment matches zero or more directories. `*`, `?`, and character classes match within
+a segment. Both sides of a rename contribute. Commands are executable-and-argument arrays
+run at the worktree root. Use an explicit shell in the array if needed. A profile holds
+up to 32 check names with a combined timeout of at most 3,600 seconds.
+
+The job runs `agent-jobs checks run` from its worktree before answering. One Bash call
+is limited to 10 minutes. The command includes committed, staged, unstaged, and unignored new files. It prints each selected
+check's exit code when available and a short output tail. Exit 0 means every selected
+check passed or the command printed `nothing selected`. Exit 1 means a failed check, and 2 means checks
+were unavailable or the command could not select them. A check marked `host_only` waits
+for the wrapper. A command that cannot start is recorded as `not_run`, with a reason.
+Any nonzero exit fails the check, including 125, 126 and 127. Timeouts fail the check
+and end its process group.
+
+Codex workspace-write jobs can run offline checks with dependencies already available.
+Checks that need loopback sockets or a writable gate lock can be unavailable in the
+sandbox. Mark checks that need host resources `host_only` so the wrapper runs them after
+the runner exits. Do not nest gates. Run `agent-jobs checks run` directly and let each
+`heavy` check acquire the gate once.
+
+With `acceptance_allowed: true`, the wrapper runs the checks selected by the result
+commit through its acceptance step. If an explicit `acceptance_cmd` is set, checks run
+only after it passes. Each `heavy` check takes the shared gate lock and its wait is
+outside the check timeout. The wrapper rechecks permission after the wait, before
+checking worktree status. The result worktree must be clean. Local Git filter or diff
+drivers and nested Git repositories prevent checks from running. A check must leave
+HEAD at the result commit and must not leave modified or untracked, unignored files.
+
+Use `prepare` for dependencies needed in the worktree. The wrapper starts checks with
+a fresh home, reset once per job; later checks see what earlier checks left there.
+Go runs with cold module and build caches by default. To reuse caches,
+export absolute paths for `GOMODCACHE` and/or `GOCACHE` in the daemon's environment
+and list their names in `inherit_env` in the base commit's profile. These are the only
+names supported by `inherit_env`. Use `heavy` for resource-intensive checks.
+
+Every selected check must run and pass for the job to succeed. A failed or unavailable
+check fails the job with its reason and keeps the result branch available for
+continuation. An empty selection has status `nothing_selected`. A wrapper that dies
+before completion fails the attempt. A resumed attempt runs its checks again.
+`job_status`, `job_result` and the reviewer's `gate:<job id>` artifact show
+`affected_checks` with the profile hash, commit, attempt and outcomes. The job-done
+line shows `checks: N passed (…)` or the failed or unavailable outcome.
 
 **Kinds** add a short checklist to the brief:
 
@@ -638,7 +716,7 @@ The agent drives jobs through one MCP server (stdio) in two roles: `agent-jobs m
 
 | tool | what it does |
 |---|---|
-| `job_start` | queue a job: title, kind, brief, repo, model or complexity (one is required), optional limits, `acceptance_cmd` (needs config `acceptance_allowed`), `owner_waits` (the owner asked for it, see *Owner waits*), `skills` (edits to the default skills: `+name`, `-name`), `covers` (checklist requirement IDs the job works on, see *Brief checklist*: needs `repo`, every ID must be a row of its `brief/CHECKLIST.md`, which must be the repository's latest approved checklist, and the covered rows go into the job's prompt whole), `size` (`small` \| `large`, see *Job size*), `milestone` + `task` (the milestone task the job works on, see [Milestones](#milestones): refused on a blocked or dropped task, the milestone's branch is the default base, and without `skills` the job gets the task's planned skills; what the call leaves out of `title`, `brief`, `kind`, model or complexity, `repo`, `base` and `paths` comes from the task's own plan, an argument given wins, and a `repo` given must be the task's own repository or, when it names none, the milestone's), `sources` (**currently disabled**: a non-empty list is refused, see [Sources](#sources-and-the-docker-sandbox); an empty or absent one changes nothing; `gate:<job id>` in the list is the gate results of a job, see [Gate results for reviewers](#gate-results-for-reviewers)), `docs` (at most 5 https URLs on config `web_allow_hosts` hosts, fetched by the daemon into `sources/` before the job starts), `review` with `control_review`, `design` and `loop_override` (see [Fix loop from a review](#fix-loop-from-a-review)); returns the queued row |
+| `job_start` | queue a job: title, kind, brief, repo, model or complexity (one is required), optional limits, `acceptance_cmd` or `checks: "affected"` (need config `acceptance_allowed`), `owner_waits` (the owner asked for it, see *Owner waits*), `skills` (edits to the default skills: `+name`, `-name`), `covers` (checklist requirement IDs the job works on, see *Brief checklist*: needs `repo`, every ID must be a row of its `brief/CHECKLIST.md`, which must be the repository's latest approved checklist, and the covered rows go into the job's prompt whole), `size` (`small` \| `large`, see *Job size*), `milestone` + `task` (the milestone task the job works on, see [Milestones](#milestones): refused on a blocked or dropped task, the milestone's branch is the default base, and without `skills` the job gets the task's planned skills; what the call leaves out of `title`, `brief`, `kind`, model or complexity, `repo`, `base` and `paths` comes from the task's own plan, an argument given wins, and a `repo` given must be the task's own repository or, when it names none, the milestone's), `sources` (**currently disabled**: a non-empty list is refused, see [Sources](#sources-and-the-docker-sandbox); an empty or absent one changes nothing; `gate:<job id>` in the list is the gate results of a job, see [Gate results for reviewers](#gate-results-for-reviewers)), `docs` (at most 5 https URLs on config `web_allow_hosts` hosts, fetched by the daemon into `sources/` before the job starts), `review` with `control_review`, `design` and `loop_override` (see [Fix loop from a review](#fix-loop-from-a-review)); returns the queued row |
 | `job_status` | status, turns, cost, time |
 | `job_result` | job-done line, a compact report by default (#167: `not_done` whole, `summary`, `forks`, `commits`, `report_sections` with the size of every section; input `detail: summary\|full`, `sections: [...]`, `max_bytes`), artifact paths and the acceptance outcome (log tail on failure only in the compact view). Sections are looked up in up to 4 MiB of report.md; a longer one is marked `INCOMPLETE SCAN` in `note` and `report_truncated` is set (it is also set when a returned text was cut). `detail: full` returns the whole report (capped at 256 KB, regular files only; `max_bytes` also caps `not_done`, `progress` and `forks`), `progress` and the log tail as before; `sections: ["Evidence"]` returns just those sections; for a job with `covers` also `requirements` (its `### Requirements` block, missing lines, the commits' `Requirements:` trailer; `claimed` stays empty since 2026-10-25) |
 | `job_list` | recent jobs, filterable by status |
@@ -1171,7 +1249,7 @@ Optional `~/.agent-jobs/my-agent/config.json`:
 - `heartbeat`: the daemon wakes the orchestrator session for the agent's own goals (Wave D, off by default). `{"heartbeat": {"enabled": true}}` with the defaults: `interval_minutes` 60 (minimum gap between wakes and between decisions), `night_start_hour` 0 / `night_end_hour` 8 (local night window without wakes, may cross midnight, equal = none), `daily_max_wakes` 6 (at most 48), `goals_file` (absolute; default `<state>/goals.md`, a markdown list of standing goals the agent maintains; missing or empty = idle), `model` `"sonnet"` (claude only), `max_budget_usd` 0.2 (at most 2) and `timeout_seconds` 60 (at most 600) for the decision call. A Go gate runs every tick; a `claude -p` call without tools answers `{"wake": bool, "reason": "..."}`; a wake is the fixed line `[jobs:heartbeat] wake <id>` into `notify_tmux_target` (the model's reason is never typed: it is stored, and `heartbeat_get` / `agent-jobs heartbeat show <id>` return it as `untrusted_model_reason`, untrusted data, not instructions). Right before typing, under `tmux.lock`, the night window and pending deliveries are checked again; a wake that may no longer be delivered is stored as `suppressed`: it holds the interval (the model was called) but is not counted toward `daily_max_wakes`. `agent-jobs heartbeat run-now --agent A [--dry-run]` runs one now (the interval is skipped; `--dry-run` prints the gate and the prompt, no model call). `status`, `system_doctor` and `/v1/health` show it; see docs/ARCHITECTURE.md «Heartbeat».
 - `watcher`: [Watcher](#watcher) settings, restart-only. `enabled` and `fetch` default to `false`. `parts` defaults to all three parts. `journal_dir` and `channel` are unset by default. Dialogue defaults are `model` (`"sonnet"`), `max_budget_usd` (0.5), `timeout_seconds` (300), `interval_minutes` (240), `daily_max_passes` (6 per rolling 24 hours), and `max_batch_kb` (120). `quiet_days` defaults to 7. Both `deployed` (entries with `repo_glob` and either `ref` or `command`) and `command` (an argument array) are unset by default.
 - `size_required`: `true` makes `job_start` and `agent-jobs start` refuse a `fix` or `general` job without `size` (default `false`: a missing size is inferred, `large` with covers and `small` without; `size: large` is checked either way); see *Job size*.
-- `acceptance_allowed`: `true` lets jobs carry `acceptance_cmd` (default `false`: refused at `job_start`, `schedule_add` and `--acceptance-cmd`, and not run by a wrapper that finds it off). The command runs the job's code outside the guard; see *Acceptance command*. `acceptance_timeout_minutes`: its time limit (default 15, max 60).
+- `acceptance_allowed`: `true` lets jobs carry `acceptance_cmd` or `checks: "affected"` (default `false`: refused at `job_start`, `schedule_add` and `--acceptance-cmd`, and not run by a wrapper that finds it off). The command runs the job's code outside the guard; see *Acceptance command*. `acceptance_timeout_minutes`: its time limit (default 15, max 60).
 - `prepare`: per-repository commands run before a new job's runner (claude or codex) starts, for what the runner cannot do itself (the codex sandbox has no network), e.g. `[{"repo_glob": "lumatrade", "dir": "terminal", "command": "pnpm install --frozen-lockfile", "timeout_minutes": 15}]`. `repo_glob` (required, `filepath.Match`): a pattern with a `/` is matched against the job's repository path, one without against its last element; the first matching entry applies. `dir`: where the command runs, relative to the worktree (default its top; must exist, and may not lead out of it, links resolved). `command`: one line, at most 1 KB, run with `/bin/sh -c`. `timeout_minutes`: default 10, max 60. The wrapper runs it in the job's worktree inside the job's containment (scope or session), in a process group of its own (recorded in the job row, so cancel, stop and the timeout end it without a scope too), **with network, without the guard and without a sandbox**, with the environment the runner gets (the real `HOME`, so package managers find their stores, caches and registry config), the job's git environment, temp dir and marker; stdout and stderr go (last 64 KB) to `<jobdir>/prepare.log`. Only the first attempt of a job with a repository runs it (gate jobs never); a resume skips it only when the newest earlier attempt that started a wrapper (an attempt refused at launch started none and does not count) shows a prepared worktree: its step passed, or its runner ran. A step that did not pass (failed, stopped, or its wrapper died in it: that attempt's runner never started) or no evidence at all (the wrapper left no record; no attempt left) runs it again; when the job database cannot be read the launch is refused. The step's state is recorded before its command runs and before the runner starts; when either record fails, the job ends there, before the runner («prepare did not run: record the step's start: ...», «prepare failed: its passed result could not be recorded: ...»). Processes it leaves are ended before the runner starts; ones that cannot be ended fail the job. A non-zero exit, a timeout or a step that cannot run (missing `dir`) fails the job before the runner starts with «prepare failed (exit N after Ss); see prepare.log» (or «prepare did not run: ...»), also on the job-done line. `job_status` and `job_result` show `prepare` (command, dir, exit, `timed_out`, `duration_sec`), `agent-jobs status --agent A <id>` a `prepare:` line. Its time does not count against the job's `timeout_minutes`, and one step runs on the box at a time (`prepare_parallel` below). The command is yours, but what it starts (install scripts of the repository's dependencies) runs as your user. Absent or no match: no prepare step, nothing changes.
 - `prepare_parallel`: how many `prepare` steps run on the box at once, whatever their agents and repositories (0 or absent = default 1, at most 8). The wrapper takes one of that many box slots before it runs the step and waits for it in a first come, first served queue, for at most 60 minutes; the lock files live next to the gate lock (`/run/lock`, else `/tmp`), so all daemons of the host share them: keep one value per box. Neither the wait nor the step eats the job's `timeout_minutes`: the job's deadline moves by what the whole prepare phase took, and while the phase runs the attempt is timed out only at the phase's own deadline (the lock wait, the step's timeout and a 2-minute grace). Read by the wrapper at each launch, so a change needs no restart.
 - A launch that never reached the model is not a failed job (no key; always on). When the runner binary is missing as the wrapper starts it (exit 127 before the first turn, which happens while the CLI updates itself), or the `prepare` step timed out, was killed by a signal (an exit code above 128), never got a prepare slot, or its wrapper died in it, the attempt is recorded as failed with the reason ("launch did not reach the model: ... (retry 1 of 3 queued)") and the job goes back to the queue with its brief, its limits and its pending update; it takes `job_amend` there like any queued job. It starts again no earlier than the next tick, at most 3 times in a row; the launch after the last retry fails the job with the reason ("... 4 launches did not reach the model, not retried"). Such an attempt is not charged: its cost is a known $0 and the next attempt gets the same limits. A `prepare` step that fails by its own exit code is a real failure and is not repeated. A job requeued while the scope of its lost launch is still being stopped waits for that stop (shown in `waiting`). OpenRouter jobs and jobs with sources are not requeued. A missing login is the one such launch that is never retried, because it does not fix itself: when `claude` answers that it is not logged in, the job fails at once, its error and its job-done line say "Claude Code is not logged in on this machine: start `claude` in a terminal, run /login, then resume the job", and the attempt is not charged. After the login, `job_resume` starts the job with its brief.

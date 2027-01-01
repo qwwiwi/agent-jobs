@@ -58,6 +58,13 @@ func (m *Manager) publishResultBranch(j *store.Job) error {
 	if err != nil {
 		return fail(err)
 	}
+	if j.AffectedProfileVersion != "" {
+		// Checks may run repository code. Publish the runner's commit even if a check moved HEAD.
+		res := m.endedResult(j)
+		if res.AffectedCommit != "" {
+			head = res.AffectedCommit
+		}
+	}
 	if head == j.BaseCommit {
 		return nil
 	}

@@ -1644,3 +1644,35 @@ func TestRsyncBareExpansionAndDataValues(t *testing.T) {
 		})
 	}
 }
+
+func TestDecideAffectedChecks(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		allowed bool
+	}{
+		{"agent-jobs checks run", true},
+		{"agent-jobs checks run --extra", false},
+		{"agent-jobs checks run && true", false},
+		{"true; agent-jobs checks run", false},
+		{"echo $(agent-jobs checks run)", false},
+		{"agent-jobs checks run $(true)", false},
+		{"./agent-jobs checks run", false},
+		{"/other/bin/agent-jobs checks run", false},
+		{"PATH=. agent-jobs checks run", false},
+		{"env agent-jobs checks run", false},
+		{"agent-jobs checks run > result", false},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{
+				"tool_name": "Bash", "tool_input": map[string]string{"command": tc.command},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reason, err := Decide(strings.NewReader(string(raw)), Config{})
+			if err != nil || (reason == "") != tc.allowed {
+				t.Fatalf("Decide = %q, %v, want allowed=%v", reason, err, tc.allowed)
+			}
+		})
+	}
+}

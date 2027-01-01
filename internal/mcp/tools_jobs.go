@@ -144,7 +144,8 @@ type JobView struct {
 	// Omitted when no prepare step ran (none configured, or not started yet).
 	Prepare *jobs.PrepareResult `json:"prepare,omitempty"`
 	// AcceptanceCmd is the command the job must pass after claude exits 0 (empty = none).
-	AcceptanceCmd string `json:"acceptance_cmd,omitempty"`
+	AcceptanceCmd  string                     `json:"acceptance_cmd,omitempty"`
+	AffectedChecks *jobs.AffectedChecksResult `json:"affected_checks,omitempty"`
 	// Skills are the catalog skills selected at job_start; SkillsDelivered those linked into the work
 	// dir for the current attempt; SkillsNote why a selected one was not (repository wins, codex).
 	Skills          []string `json:"skills,omitempty"`
@@ -203,7 +204,7 @@ func view(m *jobs.Manager, j *store.Job) JobView {
 		CleanedAt: fmtTS(j.CleanedAt), OwnerWaits: j.OwnerWaits, ResumedFrom: j.ResumedFrom,
 		ScheduleID: j.ScheduleID, Error: j.Error, CommitSkipped: j.CommitSkipped, JobDir: m.JobDir(j.ID), Containment: jobs.Containment(j),
 		SessionID: j.SessionID, Attempt: j.Attempt, RunMode: j.RunMode, ReasoningEffort: j.ReasoningEffort,
-		AcceptanceCmd: j.AcceptanceCmd, Skills: j.Skills, SkillsDelivered: j.SkillsDelivered, SkillsNote: j.SkillsNote,
+		AcceptanceCmd: j.AcceptanceCmd, AffectedChecks: m.AffectedChecksOf(j), Skills: j.Skills, SkillsDelivered: j.SkillsDelivered, SkillsNote: j.SkillsNote,
 		Outcome: j.Outcome, OutcomeNote: j.OutcomeNote, BaseBranch: j.BaseBranch, MergeNote: j.MergeNote,
 		RequestedBranch: j.RequestedBranch, Branch: j.Branch, BranchNote: j.BranchNote,
 		Covers: j.Covers, Size: j.Size, CodexSandbox: launchCodexSandbox(m, j), Prepare: m.PrepareResultOf(j),
@@ -280,6 +281,7 @@ type JobStartInput struct {
 	Branch              string   `json:"branch,omitempty" jsonschema:"optional result branch; default job/<id>. Published only with commits, never for review or research. Create-only: an existing branch is never moved; job/<id> is published instead (job/<id>-<attempt> for a resumed attempt) and branch_note says so. Invalid names, main, master, release*, job and job/* are refused"`
 	Runner              string   `json:"runner,omitempty" jsonschema:"claude | codex; default: codex for a gpt-* model, else claude. Codex jobs: kind review or research only (read-only sandbox) unless the config allows writes; no turn or budget caps (the timeout is the limit), cost unknown, no resume, no guard hook"`
 	ReasoningEffort     string   `json:"reasoning_effort,omitempty" jsonschema:"reasoning effort, recorded on the job. Claude: low | medium | high | xhigh | max, passed as --effort (a repository's effortLevel cannot change it); default from config effort_by_kind, else high (general: medium). Codex: low | medium | high; default from config codex_reasoning_effort, else high"`
+	Checks              string   `json:"checks,omitempty" jsonschema:"affected enables checks from the repository base profile for fix and general jobs with acceptance_allowed"`
 	AcceptanceCmd       string   `json:"acceptance_cmd,omitempty" jsonschema:"fix and general jobs only, refused unless config acceptance_allowed is true: one-line shell command (max 1 KB) run in the job worktree after claude exits 0, outside the guard; non-zero or timeout (acceptance_timeout_minutes, default 15) fails the job with acceptance failed"`
 	OwnerWaits          bool     `json:"owner_waits,omitempty" jsonschema:"true when the owner asked for this job and waits for its result: the job-done line ends with 'owner waits' and this session cannot end a turn silently until you write to the owner and call owner_replied"`
 	Covers              []string `json:"covers,omitempty" jsonschema:"checklist requirement IDs this job works on (R01, R03i, G02; Wave F): the report must then carry a ### Requirements block in Findings / Changes, one line per ID (R01 · done|partial|missing|placeholder|not-touched · evidence); without the block, or with no line for any covered ID, it is off contract; ran: and REDPROOF fields are shown when given, never required. The covered rows (ID, verbatim, contract) are read from the repo's brief/CHECKLIST.md and put into the job's prompt; an ID missing there refuses the start"`
@@ -318,7 +320,7 @@ func addJobStart(s *sdk.Server, d Deps) {
 		j, err := d.Manager.Enqueue(jobs.StartRequest{
 			Title: in.Title, Kind: in.Kind, Brief: in.Brief, RepoPath: in.Repo, Base: in.Base, Branch: in.Branch, Model: in.Model,
 			Complexity: in.Complexity, MaxTurns: in.MaxTurns, MaxBudgetUSD: in.MaxBudgetUSD, TimeoutMinutes: in.TimeoutMinutes,
-			Runner: in.Runner, ReasoningEffort: in.ReasoningEffort, AcceptanceCmd: in.AcceptanceCmd,
+			Runner: in.Runner, ReasoningEffort: in.ReasoningEffort, AcceptanceCmd: in.AcceptanceCmd, Checks: in.Checks,
 			OwnerWaits: in.OwnerWaits, Skills: in.Skills, Covers: in.Covers, Size: in.Size, SizeRule: true,
 			Milestone: in.Milestone, Task: in.Task, Sources: in.Sources, Docs: in.Docs,
 			Paths: in.Paths, OnOverlap: in.OnOverlap, Parent: in.Parent, Review: in.Review, ControlReview: in.ControlReview,
@@ -425,7 +427,8 @@ type JobResultOutput struct {
 	// Attempts lists every attempt of a resumed job, oldest first; the last one is the current row.
 	Attempts []AttemptView `json:"attempts,omitempty"`
 	// Acceptance is the acceptance command's outcome (jobs with acceptance_cmd only).
-	Acceptance *AcceptanceView `json:"acceptance,omitempty"`
+	Acceptance     *AcceptanceView            `json:"acceptance,omitempty"`
+	AffectedChecks *jobs.AffectedChecksResult `json:"affected_checks,omitempty"`
 	// Prepare is the repository's prepare step as the wrapper ran it before the runner (omitted when
 	// none ran); its output is prepare.log among the artifacts.
 	Prepare *jobs.PrepareResult `json:"prepare,omitempty"`
@@ -547,6 +550,7 @@ func addJobResult(s *sdk.Server, d Deps) {
 			return nil, JobResultOutput{}, err
 		}
 		out.Crew, out.CrewError = crewView(m, j)
+		out.AffectedChecks = m.AffectedChecksOf(j)
 		if !out.Finished {
 			out.Note = "job is " + j.Status + "; the session gets a [jobs:job-done] line when it ends"
 			return nil, out, nil

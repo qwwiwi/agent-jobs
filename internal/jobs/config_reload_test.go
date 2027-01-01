@@ -255,7 +255,7 @@ func TestWrapperAcceptanceRequiresLaunchAndDiskPermission(t *testing.T) {
 	}{
 		{"missing launch authorization", `{"acceptance_allowed":true}`, "not authorized by the launching daemon", false},
 		{"disk revoked", `{"acceptance_allowed":false}`, "acceptance_allowed is off", true},
-		{"invalid disk", `{"acceptance_allowed":true,"max_running":99}`, "config (acceptance timeout)", true},
+		{"invalid disk", `{"acceptance_allowed":true,"max_running":99}`, "cannot read acceptance_allowed from config.json", true},
 		{"allowed", `{"acceptance_allowed":true}`, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -270,16 +270,14 @@ func TestWrapperAcceptanceRequiresLaunchAndDiskPermission(t *testing.T) {
 				}
 			}
 			writeReloadConfig(t, m, tc.disk)
-			a, err := openAcceptance(m.JobDir(j.ID), "tok")
-			if a != nil {
-				defer a.st.Close()
-			}
+			a := wrapperAcceptance{dir: m.JobDir(j.ID), st: m.Store, job: j, token: "tok"}
+			_, err := a.permission()
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("wrapper permission: %v, want %q", err, tc.want)
 				}
-			} else if err != nil || a == nil || a.cmd != "true" {
-				t.Fatalf("authorized acceptance unavailable: acceptance=%+v error=%v", a, err)
+			} else if err != nil {
+				t.Fatalf("authorized acceptance unavailable: %v", err)
 			}
 		})
 	}

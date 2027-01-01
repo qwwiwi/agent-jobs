@@ -19,16 +19,9 @@ func TestAcceptanceLockWaitStartsAfterPrepare(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	started := now.Add(-(10*time.Minute + 5*time.Second))
 	mustExec(t, rawDB(t, m), `UPDATE jobs SET started_at=?, prepare_sec=600 WHERE id=?`, started.Unix(), j.ID)
-	a, err := openAcceptance(m.JobDir(j.ID), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.st.Close()
-	if want := started.Add(10 * time.Minute); !a.started.Equal(want) {
-		t.Fatalf("the lock wait counts from %s, want %s (the start moved by prepare_sec)", a.started, want)
-	}
+	a := wrapperAcceptance{job: get(t, m, j.ID)}
 	// 5 s of the job's own time used: 2 x 1 min less the margin and those 5 s are left.
-	if wait, _ := acceptanceLockWait(a.started, a.jobTimeout, now); wait != 2*time.Minute-acceptanceLockMargin-5*time.Second {
+	if wait, _ := a.lockWait(now); wait != 2*time.Minute-acceptanceLockMargin-5*time.Second {
 		t.Fatalf("lock wait after a 10-minute prepare: %s", wait)
 	}
 }

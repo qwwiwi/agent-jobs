@@ -278,6 +278,9 @@ func (m *Manager) JobSettings(j *store.Job, gitDirs ...string) map[string]any {
 	protected := append(append(m.skillProtected(j), m.sessionProtected(j)...), m.briefProtected(j)...)
 	protected = append(protected, m.ChecklistLockDir())
 	protected = append(protected, m.pluginProtected(j)...)
+	if j.AffectedProfileVersion != "" {
+		protected = append(protected, filepath.Join(m.JobDir(j.ID), affectedSettingsFile))
+	}
 	if len(j.SourceFiles) > 0 || len(j.Docs) > 0 {
 		protected = append(protected, filepath.Join(m.JobDir(j.ID), SourcesDir))
 	}
@@ -547,6 +550,9 @@ func (m *Manager) buildPrompt(j *store.Job, ownerRules string, cards []Card, not
 		}
 		work = fmt.Sprintf("Your working directory is a git worktree of the repository at base commit %s (detached HEAD). "+
 			"%s The diff is measured from that base.", j.BaseCommit, commit)
+	}
+	if j.AffectedProfileVersion != "" {
+		work += "\n\n" + affectedPromptLine
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n\n%s%s%s%s%s\n\n## Owner rules\n\n%s\n\n", pre, cfg.codexSandboxSection(j), codexReadDirsSection(j, cfg.CodexReadDirs),
