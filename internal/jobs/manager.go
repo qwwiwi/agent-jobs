@@ -1265,7 +1265,7 @@ func (m *Manager) spawn(j *store.Job, token, unit string, plan launchPlan) (int,
 	}
 	argv = append(append(argv, "--", bin), plan.args...)
 	if unit != "" {
-		argv = append(scopeArgv(unit, fmt.Sprintf("agent-jobs job %s (agent %s)", j.ID, m.Agent), m.KillGrace), argv...)
+		argv = append(m.Config().jobScopeArgv(unit, fmt.Sprintf("agent-jobs job %s (agent %s)", j.ID, m.Agent), m.KillGrace), argv...)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = filepath.Join(dir, "work")
@@ -2007,10 +2007,23 @@ func (m *Manager) collect() error {
 		}
 		dir := m.JobDir(j.ID)
 		dur := attemptSeconds(j, now)
-		// Only the token-bound completion can end an attempt; files are diagnostic.
+		// Use token-bound completion when available. The exit_code file is diagnostic.
 		if code, ok := m.completedCode(j); ok {
 			m.collectExited(j, code, dur, now)
 			continue
+		}
+		if j.ScopeUnit != "" && !alive(j.PID) {
+			// A dead wrapper can leave its counter in a scope held alive by descendants.
+			if limit := exitedWrapperProcessLimit(j.PID, j.ScopeUnit); limit != nil {
+				res, killed := m.killedResult(j)
+				if res.Completed {
+					m.collectExited(j, res.ExitCode, dur, now)
+				} else {
+					res.ProcessLimit = limit
+					m.finish(j, store.StatusFailed, res, killed, dur, "", now)
+				}
+				continue
+			}
 		}
 		if j.StartedAt != nil && now.After(jobDeadline(j)) {
 			// Time the job spent waiting for the gate lock is not its own (#208): credit it first.
@@ -2101,6 +2114,10 @@ func (m *Manager) collectExited(j *store.Job, code, dur int, now time.Time) {
 	}
 	code = res.ExitCode
 	status, msg := m.verdict(j, code, res, dir)
+	if status == store.StatusFailed && (res.ProcessLimit != nil || res.ProcessLimitHit) {
+		m.finish(j, status, res, false, dur, msg, now)
+		return
+	}
 	if said := notLoggedIn(j, res); said != "" && status == store.StatusFailed {
 		m.finishNoLogin(j, res, dur, said, now)
 		return
@@ -2208,6 +2225,13 @@ func (m *Manager) finish(j *store.Job, status string, res StreamResult, killed b
 	if err := m.closingAdmission(j, func() error {
 		if note := m.endAdvisorsHeld(j.ID); note != "" {
 			status, msg = advisorsNotEnded(status, msg, note)
+		}
+		if note := processLimitNote(status, res); note != "" {
+			if msg == "" {
+				msg = note
+			} else {
+				msg = note + "; " + msg
+			}
 		}
 		// Before the row turns terminal, so that no job-done line is built without it.
 		if err := m.Store.SetCommitSkipped(j.ID, j.LaunchToken, res.CommitSkipped); err != nil {

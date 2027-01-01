@@ -70,6 +70,25 @@ func LimitsText(j *store.Job) string {
 // job's line without it.
 const doneLinePrefix = "[jobs:job-done] job "
 
+const processLimitHitNote = "hit the process limit"
+
+func processLimitNote(status string, res StreamResult) string {
+	reason := processLimitReason
+	if status == store.StatusSucceeded {
+		reason = processLimitHitNote
+	}
+	if limit := res.ProcessLimit; limit != nil {
+		if status == store.StatusSucceeded {
+			reason = fmt.Sprintf("%s %d times", reason, limit.Count)
+		}
+		return fmt.Sprintf("%s (job_tasks_max=%d)", reason, limit.Max)
+	}
+	if res.ProcessLimitHit {
+		return reason
+	}
+	return ""
+}
+
 // DoneLine is the one line delivered to the agent's live session.
 // The model and the reasoning effort follow the duration (rows from before the effort was recorded
 // show neither). A job failed because processes survived it says so at the end of the line; a job
@@ -98,6 +117,11 @@ func doneLine(j *store.Job, dirNote int64, cost, suspicious, uiNote string) stri
 	}
 	if c := Containment(j); c != "" && (j.ScopeUnit == "" || j.ScopePending) {
 		line += " · " + c // the weaker containment, or a scope stop still pending, is said on the line
+	}
+	note, _, _ := strings.Cut(j.Error, "; ")
+	if note == processLimitReason || strings.HasPrefix(note, processLimitReason+" (job_tasks_max=") ||
+		note == processLimitHitNote || strings.HasPrefix(note, processLimitHitNote+" ") {
+		line += " · " + RedactPrintable(note, 120)
 	}
 	if strings.Contains(j.Error, ReasonSurvivors) {
 		line += " · " + ReasonSurvivors

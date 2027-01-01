@@ -36,12 +36,13 @@ func cmdDoctorFix(args []string) error {
 	if err != nil {
 		return err
 	}
-	return doctorFix(env, *fix, *asJSON, os.Stdout)
+	processLimit := m.Config().ProcessLimitCheck()
+	return doctorFix(env, *fix, *asJSON, os.Stdout, &processLimit)
 }
 
 // doctorFix prints the report; with fix it first shows the plan, then changes the files and prints what
 // it did. It returns an error when --fix was asked for and something was refused.
-func doctorFix(env jobs.DoctorFixEnv, fix, asJSON bool, w io.Writer) error {
+func doctorFix(env jobs.DoctorFixEnv, fix, asJSON bool, w io.Writer, processLimit *jobs.Check) error {
 	plan := jobs.DoctorFix(env, false)
 	rep := plan
 	todo := plan.Removable + len(plan.Binaries.Removable)
@@ -56,10 +57,16 @@ func doctorFix(env jobs.DoctorFixEnv, fix, asJSON bool, w io.Writer) error {
 	if asJSON {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(rep); err != nil {
+		if err := enc.Encode(struct {
+			jobs.DoctorFixReport
+			ProcessLimit *jobs.Check `json:"process_limit,omitempty"`
+		}{rep, processLimit}); err != nil {
 			return err
 		}
 	} else {
+		if processLimit != nil {
+			fmt.Fprintln(w, "job process limit:", processLimit.Detail)
+		}
 		printDoctorFix(w, rep, env.Agent, fix)
 	}
 	if !fix {

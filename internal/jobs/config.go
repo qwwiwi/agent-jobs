@@ -153,6 +153,8 @@ type Config struct {
 	// "auto" (default) = its own transient systemd user scope when `systemd-run --user` works, else the
 	// weaker session containment; "required" = a job that cannot get a scope is refused; "off" = never.
 	CgroupScope string `json:"cgroup_scope"`
+	// JobTasksMax caps the processes and threads in each job's systemd scope. 0 uses the default.
+	JobTasksMax int `json:"job_tasks_max"`
 	// TrashRoots are the absolute directories trash_move may take paths from (and trash_restore put
 	// them back into). Empty = none: trash is closed until the owner names its roots. The agent-jobs
 	// home, the owner rules, the binary, ~/.claude and any `.git` are refused in every root.
@@ -648,6 +650,9 @@ func parseConfig(stateDir string, b []byte) (Config, error) {
 	}
 	if !slices.Contains(CgroupScopeModes, c.CgroupScope) {
 		return c, fmt.Errorf("config.json: cgroup_scope %q must be one of auto|required|off", c.CgroupScope)
+	}
+	if c.JobTasksMax < 0 {
+		return c, fmt.Errorf("config.json: job_tasks_max %d must be 0 (default %d) or positive", c.JobTasksMax, defaultJobTasksMax)
 	}
 	if c.JobDirNoteMB != nil && *c.JobDirNoteMB < 0 {
 		return c, fmt.Errorf("config.json: job_dir_note_mb %d must be 0 (never) or positive", *c.JobDirNoteMB)

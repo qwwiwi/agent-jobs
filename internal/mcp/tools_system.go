@@ -32,6 +32,8 @@ type SystemDoctorOutput struct {
 	Queue    jobs.QueueStatus `json:"queue"`
 	Procs    jobs.ProcsReport `json:"processes"`
 	Hooks    []jobs.Check     `json:"hooks"`
+	// ProcessLimit reports the task cap available for new job scopes.
+	ProcessLimit jobs.Check `json:"process_limit"`
 	// Delivery says in plain words how job-done lines reach the session this server belongs to (tmux,
 	// the plugin's Stop hook, a background wait, the next prompt); every open session when this server
 	// does not know its own.
@@ -104,7 +106,7 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 			"queue.gate_lock is the box-wide gate lock that serializes heavy steps (gates, acceptance steps): its holder and this agent's running jobs waiting for it), " +
 			"processes that outlived their job or session and running rows with a dead pid, and jobs whose sandbox " +
 			"containers are not removed yet (pending_containers, each a problem) (doctor procs, report only: " +
-			"nothing is killed here), and the hooks every job depends on (the guard blocks git push and allows ls, " +
+			"nothing is killed here), process_limit (whether new jobs get a systemd task cap), and the hooks every job depends on (the guard blocks git push and allows ls, " +
 			"owner rules readable, notify target exists), and the last daily run of prune and doctor procs (time and " +
 			"counts: jobs pruned, bytes freed, archived, ghosts found), and notify_owner notifications of the last 24 h that were " +
 			"not delivered to the session, and dead-man's switch checks whose latest expected time passed without a mark " +
@@ -130,6 +132,11 @@ func addSystemDoctor(s *sdk.Server, d Deps) {
 	}, func(_ context.Context, _ *sdk.CallToolRequest, _ SystemDoctorInput) (*sdk.CallToolResult, SystemDoctorOutput, error) {
 		m := d.Manager
 		out := SystemDoctorOutput{Problems: []string{}, Disk: m.Disk(), Hooks: m.Hooks(), SkillWarnings: m.SkillWarnings(), PluginWarnings: m.PluginWarnings()}
+		cfg := m.Config()
+		out.ProcessLimit = cfg.ProcessLimitCheck()
+		if problem := cfg.ProcessLimitProblem(out.ProcessLimit); problem != "" {
+			out.Problems = append(out.Problems, problem)
+		}
 		var err error
 		if out.Queue, err = m.Queue(); err != nil {
 			return nil, out, err

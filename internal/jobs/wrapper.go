@@ -28,6 +28,8 @@ type StreamResult struct {
 	ExitCode        int
 	IdleReason      string
 	SweepFailure    string
+	ProcessLimit    *processLimitEvent `json:",omitempty"`
+	ProcessLimitHit bool               `json:",omitempty"` // older wrappers recorded only a flag
 	FallbackSession string
 	Progressed      bool
 	// uncharged is set by the daemon for an attempt that never reached the model (launchretry.go): its
@@ -773,8 +775,12 @@ func RunWrapper(jobDir, token string, argv []string, opts WrapperOptions) int {
 	var prepared *PrepareResult   // the prepare step's result goes into every record of this launch
 	var openRouter *openRouterJob // an OpenRouter job's proxy: its cost goes into every record
 	var costJournal *orJournal    // an OpenRouter job's line in the cost journal
+	scope := ownJobScope(wrapperScope(jobDir))
 	record := func(res StreamResult) error {
 		res.Prepare = prepared
+		if res.Completed {
+			res.ProcessLimit = readProcessLimit(scope)
+		}
 		if openRouter != nil {
 			openRouter.apply(&res)
 		}
@@ -891,7 +897,8 @@ func RunWrapper(jobDir, token string, argv []string, opts WrapperOptions) int {
 	code, idleClosed, res := runClaude(jobDir, opts.prompt(), argv, opts.Runner, idle, stderrLog, runEnv, watch, observe)
 	// Not after exit 127: the runner binary was not found, and the fallback would not find it either (the
 	// daemon puts the job back into the queue, launchretry.go).
-	if !idleClosed && opts.FallbackPrompt != "" && code != 0 && code != 127 && code < 128 && !res.Progressed && !res.Found {
+	if !idleClosed && opts.FallbackPrompt != "" && code != 0 && code != 127 && code < 128 &&
+		!res.Progressed && !res.Found && readProcessLimit(scope) == nil {
 		code, idleClosed, res = runFallback(jobDir, argv, opts, idle, stderrLog, code, res, record, runEnv)
 	}
 	if openRouter != nil {

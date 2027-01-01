@@ -1662,6 +1662,10 @@ func cmdDaemon(args []string) error {
 	defer stop()
 	// The reference interval is fixed («раз в минуту»); it is not configurable.
 	m.Log.Printf("daemon started, interval %s, state %s", jobs.TickInterval, m.StateDir)
+	cfg := m.Config()
+	if problem := cfg.ProcessLimitProblem(cfg.ProcessLimitCheck()); problem != "" {
+		m.Log.Print(problem)
+	}
 	// What the daemon runs: the orchestrator's MCP server compares itself with it (job_start, system_doctor).
 	if err := m.WriteDaemonInfo(); err != nil {
 		m.Log.Printf("%v (MCP servers cannot compare their version with the daemon's)", err)

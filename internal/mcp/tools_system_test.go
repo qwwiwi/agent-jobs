@@ -3,6 +3,7 @@ package mcp
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +23,46 @@ func TestSystemAndFileToolsAreOrchestratorOnly(t *testing.T) {
 		if Allowed(RoleJob, name) || !Allowed(RoleOrchestrator, name) {
 			t.Fatalf("%s: wrong audience", name)
 		}
+	}
+}
+
+func TestSystemDoctorProcessLimitProblem(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cgroup scopes are Linux")
+	}
+	m := newManager(t)
+	m.SelfBin = selfBin
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$TEST_SCOPE_AVAILABLE" = yes ] || exit 1
+case " $* " in *TasksMax*) echo 'task limit unavailable' >&2; exit 1 ;; esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "systemd-run"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cs := connect(t, mustServer(t, m))
+	for _, tc := range []struct {
+		name, mode, scopes string
+		wantProblem        bool
+	}{
+		{"scope without cap", jobs.ScopeAuto, "yes", true},
+		{"scope unavailable", jobs.ScopeAuto, "no", false},
+		{"scope disabled", jobs.ScopeOff, "yes", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENT_JOBS_CGROUP_SCOPE", tc.mode)
+			t.Setenv("TEST_SCOPE_AVAILABLE", tc.scopes)
+			var out SystemDoctorOutput
+			call(t, cs, "system_doctor", map[string]any{}, &out)
+			i := slices.IndexFunc(out.Problems, func(p string) bool { return strings.HasPrefix(p, "process_limit:") })
+			if out.ProcessLimit.OK || (i >= 0) != tc.wantProblem {
+				t.Fatalf("cap check %+v, problems %q", out.ProcessLimit, out.Problems)
+			}
+			if i >= 0 && !strings.Contains(out.Problems[i], "job_tasks_max=2000") {
+				t.Fatalf("problem omits the setting: %q", out.Problems[i])
+			}
+		})
 	}
 }
 

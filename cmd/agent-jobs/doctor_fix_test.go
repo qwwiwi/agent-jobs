@@ -73,10 +73,13 @@ func TestDoctorFixCLIReportsWithoutTheFlag(t *testing.T) {
 	env, settings := doctorFixHome(t, true)
 	before, _ := os.ReadFile(settings)
 	var out bytes.Buffer
-	if err := doctorFix(env, false, false, &out); err != nil {
+	t.Setenv("AGENT_JOBS_CGROUP_SCOPE", jobs.ScopeOff)
+	check := (jobs.Config{}).ProcessLimitCheck()
+	if err := doctorFix(env, false, false, &out, &check); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
+		"job process limit: no process cap",
 		"plugin: agent-jobs@agent-jobs 1.0.0, installed and enabled",
 		settings + " (user)",
 		"remove  hooks.Stop[0].hooks[0]  agent-jobs hook stop --agent a",
@@ -99,7 +102,7 @@ func TestDoctorFixCLIReportsWithoutTheFlag(t *testing.T) {
 func TestDoctorFixCLIFixes(t *testing.T) {
 	env, settings := doctorFixHome(t, true)
 	var out bytes.Buffer
-	if err := doctorFix(env, true, false, &out); err != nil {
+	if err := doctorFix(env, true, false, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	backups, _ := filepath.Glob(settings + ".agent-jobs-backup-*")
@@ -118,7 +121,7 @@ func TestDoctorFixCLIFixes(t *testing.T) {
 	}
 	// A second run has nothing to do and says so.
 	out.Reset()
-	if err := doctorFix(env, true, false, &out); err != nil {
+	if err := doctorFix(env, true, false, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "nothing is installed twice") {
@@ -134,7 +137,7 @@ func TestDoctorFixCLIRefusesWithoutThePlugin(t *testing.T) {
 	env, settings := doctorFixHome(t, false)
 	before, _ := os.ReadFile(settings)
 	var out bytes.Buffer
-	err := doctorFix(env, true, false, &out)
+	err := doctorFix(env, true, false, &out, nil)
 	if err == nil || !strings.Contains(err.Error(), "not proven installed and enabled") {
 		t.Fatalf("error %v; output:\n%s", err, out.String())
 	}
@@ -150,11 +153,15 @@ func TestDoctorFixCLIRefusesWithoutThePlugin(t *testing.T) {
 func TestDoctorFixCLIJSONAndUsage(t *testing.T) {
 	env, _ := doctorFixHome(t, true)
 	var out bytes.Buffer
-	if err := doctorFix(env, false, true, &out); err != nil {
+	t.Setenv("AGENT_JOBS_CGROUP_SCOPE", jobs.ScopeOff)
+	check := (jobs.Config{}).ProcessLimitCheck()
+	if err := doctorFix(env, false, true, &out, &check); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), `"removable": 1`) || !strings.Contains(out.String(), `"proven": true`) {
-		t.Fatalf("json:\n%s", out.String())
+	for _, field := range []string{`"removable": 1`, `"proven": true`, `"process_limit": {`, "no process cap"} {
+		if !strings.Contains(out.String(), field) {
+			t.Fatalf("JSON missing %q:\n%s", field, out.String())
+		}
 	}
 	if err := cmdDoctor([]string{"nonsense"}); err == nil || !strings.Contains(err.Error(), "doctor [--fix]") {
 		t.Fatalf("usage error: %v", err)
@@ -174,7 +181,7 @@ func TestDoctorFixCLIKeepsWhatThePluginCannotServe(t *testing.T) {
 	}
 	before, _ := os.ReadFile(settings)
 	var out bytes.Buffer
-	if err := doctorFix(env, true, false, &out); err != nil {
+	if err := doctorFix(env, true, false, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{

@@ -138,17 +138,84 @@ func ownJobScope(want string) string {
 	if err != nil {
 		return ""
 	}
-	p, ok := unifiedPath(string(b))
-	if !ok {
-		return ""
-	}
+	p, _ := unifiedPath(string(b))
+	return scopePathIn(p, want)
+}
+
+func scopePathIn(p, want string) string {
 	parts := strings.Split(p, "/")
 	for i, c := range parts {
-		if c == want {
+		if c == want && c != "" {
 			return strings.Join(parts[:i+1], "/")
 		}
 	}
 	return ""
+}
+
+const (
+	defaultJobTasksMax = 2000
+	processLimitReason = "killed: process limit"
+)
+
+func (c Config) jobTasksMax() int {
+	if c.JobTasksMax > 0 {
+		return c.JobTasksMax
+	}
+	return defaultJobTasksMax
+}
+
+type processLimitEvent struct {
+	Count uint64
+	Max   uint64
+}
+
+// readProcessLimit reads the configured ceiling and the kernel's cumulative fork-denial count.
+// The count persists as long as the scope exists.
+func readProcessLimit(scope string) *processLimitEvent {
+	if scope == "" {
+		return nil
+	}
+	dir := filepath.Join(cgroupRoot, scope)
+	limit, err := readSmall(filepath.Join(dir, "pids.max"), 64)
+	max, parseErr := strconv.ParseUint(strings.TrimSpace(limit), 10, 64)
+	if err != nil || parseErr != nil || max == 0 {
+		return nil
+	}
+	// Prefer the local counter where the kernel exposes it: a descendant might set its own limit.
+	events, err := readSmall(filepath.Join(dir, "pids.events.local"), 1024)
+	if errors.Is(err, os.ErrNotExist) {
+		events, err = readSmall(filepath.Join(dir, "pids.events"), 1024)
+	}
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(events, "\n") {
+		if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "max" {
+			count, err := strconv.ParseUint(fields[1], 10, 64)
+			if err == nil && count > 0 {
+				return &processLimitEvent{Count: count, Max: max}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func exitedWrapperProcessLimit(pid int, unit string) *processLimitEvent {
+	if runtime.GOOS != "linux" || pid <= 0 || unit == "" {
+		return nil
+	}
+	p, err := procCgroup(pid)
+	if err == nil {
+		return readProcessLimit(scopePathIn(p, unit))
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		// The wrapper can die before saving completion while descendants still hold its scope alive.
+		if scope, ok := scopeCgroupPath(unit); ok {
+			return readProcessLimit(scope)
+		}
+	}
+	return nil
 }
 
 // cgroupMembers lists the pids in the cgroup subtree at path (cgroup v2), except this process. A
@@ -237,6 +304,12 @@ var probeScope = ProbeScope
 // ProbeScope checks that a transient user scope can be created right now: it runs `true` in a
 // throwaway scope. Linux only.
 func ProbeScope() error {
+	return probeScopeWith(func(unit string) []string {
+		return []string{"systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=" + unit, "--", "true"}
+	})
+}
+
+func probeScopeWith(argvFor func(string) []string) error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("cgroup scopes need Linux with systemd (this is %s)", runtime.GOOS)
 	}
@@ -247,8 +320,8 @@ func ProbeScope() error {
 	_, _ = rand.Read(b)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := systemdCmd(ctx, "systemd-run", "--user", "--scope", "--quiet", "--collect",
-		"--unit="+ScopePrefix+"probe-"+hex.EncodeToString(b)+".scope", "--", "true")
+	argv := argvFor(ScopePrefix + "probe-" + hex.EncodeToString(b) + ".scope")
+	cmd := systemdCmd(ctx, argv[0], argv[1:]...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -260,14 +333,67 @@ func ProbeScope() error {
 // scopeArgv is the systemd-run prefix that puts the wrapper into its scope. systemd-run --scope
 // creates the unit, moves itself into it and then execs the wrapper, so the spawned pid is the
 // wrapper's. TimeoutStopSec is the TERM→KILL grace of a stop.
-func scopeArgv(unit, description string, grace time.Duration) []string {
+func scopeArgv(unit, description string, grace time.Duration, properties ...string) []string {
 	secs := int(grace.Round(time.Second) / time.Second)
 	if secs < 1 {
 		secs = 1
 	}
-	return []string{"systemd-run", "--user", "--scope", "--quiet", "--collect",
+	argv := []string{"systemd-run", "--user", "--scope", "--quiet", "--collect",
 		"--unit=" + unit, "--description=" + description,
-		fmt.Sprintf("--property=TimeoutStopSec=%ds", secs), "--"}
+		fmt.Sprintf("--property=TimeoutStopSec=%ds", secs)}
+	return append(append(argv, properties...), "--")
+}
+
+func (c Config) jobScopeArgv(unit, description string, grace time.Duration) []string {
+	return scopeArgv(unit, description, grace, fmt.Sprintf("--property=TasksMax=%d", c.jobTasksMax()))
+}
+
+// ProcessLimitCheck reports whether a new job on this host can get its configured task cap.
+func (c Config) ProcessLimitCheck() Check {
+	check := Check{Name: "job process limit"}
+	if c.scopeMode() == ScopeOff {
+		check.Detail = "no process cap (cgroup_scope is off)"
+		return check
+	}
+	if err := probeJobProcessLimit(c); err != nil {
+		check.Detail = "no process cap verified: " + RedactPrintable(err.Error(), 250)
+		return check
+	}
+	check.OK = true
+	check.Detail = fmt.Sprintf("TasksMax=%d per job scope (processes and threads)", c.jobTasksMax())
+	return check
+}
+
+// ProcessLimitProblem reports a missing task cap only when job scopes can still be created.
+func (c Config) ProcessLimitProblem(check Check) string {
+	if check.OK || c.scopeMode() == ScopeOff || probeScope() != nil {
+		return ""
+	}
+	return fmt.Sprintf("process_limit: job_tasks_max=%d: %s", c.jobTasksMax(), check.Detail)
+}
+
+var probeJobProcessLimit = func(c Config) error {
+	return probeScopeWith(func(unit string) []string {
+		// Read inside the transient scope before it disappears. Shell builtins also work at TasksMax=1.
+		const check = `
+while IFS= read -r line; do
+    case "$line" in
+        0::*)
+            dir="/sys/fs/cgroup${line#0::}"
+            if IFS= read -r actual < "$dir/pids.max" &&
+                [ "$actual" = "$1" ] && [ -r "$dir/pids.events" ]; then
+                exit 0
+            fi
+            break
+            ;;
+    esac
+done < /proc/self/cgroup
+echo "cgroup v2 task limit or fork-denial counter unavailable" >&2
+exit 1
+`
+		argv := c.jobScopeArgv(unit, "agent-jobs process limit probe", time.Second)
+		return append(argv, "sh", "-c", check, "sh", strconv.Itoa(c.jobTasksMax()))
+	})
 }
 
 // ScopeRetryWindow is how long a launch waits (requeued every tick) for the user manager on a host where
