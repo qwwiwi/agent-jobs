@@ -142,3 +142,101 @@ The «available to a job» list is built as an allowlist, not as a list of bans:
 6. Cleanup from day one. Remove the worktree after reading, keeping the patches.
 
 The main rule: the main session only talks, decides and checks. Everything longer than a few steps goes into a job.
+
+## Landing a branch
+
+- `agent-jobs land enqueue --repo PATH --branch NAME --head SHA --key KEY (--title TITLE | --job ID) [--row N] [--review ID]... [--merge] [--dry-run]`
+- `agent-jobs land status ID [--json]`
+- `agent-jobs land retry ID` / `agent-jobs land retry --all`
+- `agent-jobs land stop ID` or `agent-jobs land stop --all`
+
+These commands use `--agent` or `AGENT_JOBS_AGENT` and are refused inside a job.
+The daemon processes one request at a time for a provider repository and target.
+Use one agent state database for a target so the next request can see any
+unresolved action. SQLite records each attempt's base, integration, checked
+tree, check status, PR and final squash SHA. The landing notice includes the
+register row supplied with `--row`. The PR and squash use the English `--title`
+or the title of the agent job named by `--job`. The terminal result and session
+notice are saved together.
+
+`stop --all` durably closes admission for the agent. `retry --all` reopens it.
+Stopped requests still need an individual retry.
+
+### Landing profiles
+
+Put a JSON file in `<agent-state>/land-profiles/`. One profile must match the
+canonical Git checkout path. Keep both the profile and checker executables
+outside the checkout. File arguments in all three checker commands are
+fingerprinted. Use absolute paths for files outside the checkout. Relative
+file arguments are resolved from the checkout root and run in the corresponding
+location in the isolated integration. Both path arguments and `--flag=PATH`
+forms are covered. Configure the following fields.
+
+| Field | Value |
+| --- | --- |
+| `repo` | Absolute, canonical checkout path. |
+| `provider_repo`, `repo_id` | GitHub owner/repository and the provider's numeric repository ID. |
+| `target`, `remote` | Default target branch and local remote name. |
+| `fetch_url`, `push_urls` | Exact effective fetch URL and ordered list of effective push URLs, after Git rewrites. The executor reads one fetch URL and supports multiple push URLs. |
+| `public` | Whether the provider repository is public. |
+| `required_reviews` | Positive count of distinct succeeded review jobs with the orchestrator's `accepted` outcome and an empty Blocking section. At least one must review the exact requested head. |
+| `follow_up_commits` | Optional list of full SHAs. An accepted ancestor review counts alongside the exact-head review if every commit to the head is listed and the chain is linear. |
+| `check`, `timeout_seconds`, `red_exit_codes` | Check name, timeout, and exit codes that mean a confirmed test failure. Exit 0 is success. Exit 75, interruptions and runner errors pause the operation. |
+| `run_argv`, `verify_argv` | Absolute executable followed by arguments. Whole arguments `{repo}`, `{sha}`, `{check}` and `{run_key}` expand to the isolated checkout path, integration SHA, configured check and attempt key. The check also receives `LAND_RUN_KEY`. |
+| `status_argv` | Optional receipt lookup. Include `{run_key}` as its own argument. Return zero only after confirming that the exact invocation completed successfully. A generic green verify result cannot recover a lost run result. |
+| `integration_identity`, `allowed_emails` | Explicit integration commit identity (`name`, `email`) and additional public commit or trailer addresses. |
+| `single_writer` | Owner attestation that the landing executor is the only writer on the target. Without it, automatic merging requires a strict classic GitHub branch-protection status check enforced for admins. |
+| `public_identity` | Required for a public squash. Contains the numeric `account_id`, `author` and `committer` identities, and `control_repo`, `control_pr`, `control_sha` for a control squash made with the same account and REST method. |
+
+For a public squash, supply the daemon's GitHub credential through `GH_TOKEN`
+or `GITHUB_TOKEN`. Enable **Keep my email addresses private** under
+**GitHub Settings > Emails**. Grant the credential read access to **Email addresses**
+(classic token scope `user:email`) so the executor can read the primary address's
+visibility from the email endpoint. Set `public_identity.author.email` to the
+account's GitHub noreply address and use the exact author and committer from
+the control squash. The committer can be the GitHub web-flow identity
+`GitHub <noreply@github.com>` when the control squash confirms it. The executor
+checks the account, privacy setting, control PR and recorded commit before
+submission, then checks the actual squash identities again when it reads the
+result. An unreadable or mismatched response blocks public merging.
+
+Live acceptance pending. On a disposable public control repository, use the
+same bot credential and SHA-pinned REST squash as the daemon, verify a readable
+private setting and the actual identities, and exercise refusal with an
+unreadable email endpoint before enabling public landing in production.
+
+For authenticated Git transport, configure an SSH URL and an SSH agent
+accessible to the daemon with the provider host key already trusted. Git
+transport is isolated from checkout config, global rewrites, hooks and
+credential helpers. Use a trusted runner for the check commands. The executor
+provides a detached checkout and a scrubbed environment. Apply any additional
+process isolation inside the configured runner.
+
+The provider REST squash is pinned to the checked integration SHA. With
+strict branch protection, the provider must already receive the required
+status checks from the project's configured publisher. Landing runs its
+configured check and consumes release evidence locally. Remove `admin_merge`
+from existing profiles and their `public_identity` objects before upgrading.
+
+A confirmed squash must be on the pinned target's history with exactly the
+checked tree, base parent and title. An external merge is final and reports
+`merged_unverified` with “landed elsewhere; not verified here.” A failed
+verification also reports `merged_unverified`. Both release the target.
+`paused_unknown` holds the target while the outcome is unresolved.
+`land retry` reconciles using the provider or the checker's receipt lookup.
+An authoritative missing PR or an open, unmerged PR resumes publication or
+merge preflight on the same attempt. An unreadable result stays paused.
+`land stop` releases the target and reports possibly outstanding remote
+actions. An explicit retry after a stop checks the old attempt before
+starting a replacement. Single-writer mode reconciles a previous unresolved
+submission before sending the next merge.
+
+Rebuilds retire the previous PR and remove landing branches created by the
+executor at their recorded SHA. The branches of ready or completed PRs follow
+repository policy. For a known graceful shutdown, the check runner must return
+when cancelled and support restarting the same run key. An unplanned
+interruption still needs the configured run-key receipt for check recovery.
+The approved checklist applies to the integration SHA, including a blind judge
+when the gate requires it. The daemon waits for the judge. An explicit retry
+after a judge finishes without evidence can request a fresh judge for that SHA.
+Changes to the profile or its checker file inputs invalidate the fingerprint.

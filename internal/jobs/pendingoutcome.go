@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -27,6 +28,7 @@ func (m *Manager) PendingOutcomeReminder(sessionID string) (*HookEmission, error
 	if err != nil {
 		return nil, err
 	}
+	rows = slices.DeleteFunc(rows, isLandJudge)
 	hash := ""
 	if len(rows) > 0 {
 		h := sha256.New()

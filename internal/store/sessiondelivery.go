@@ -101,15 +101,23 @@ func (s *Store) SetJobOrigin(jobID, sessionID, cwd string, now time.Time) error 
 // the place of the job id and must not be one), sessionID and cwd say whose it is, as for a job. It is
 // taken and shown once like a job-done line; the same key recorded again changes nothing.
 func (s *Store) SessionNoticeDue(key, sessionID, cwd, line string, now time.Time) error {
+	_, err := s.SessionNoticeOnce(key, sessionID, cwd, line, now)
+	return err
+}
+
+// SessionNoticeOnce reports whether it added a new notice so callers can wake
+// the session only when there is a new line.
+func (s *Store) SessionNoticeOnce(key, sessionID, cwd, line string, now time.Time) (bool, error) {
 	if key == "" {
-		return errors.New("session notice: empty key")
+		return false, errors.New("session notice: empty key")
 	}
-	_, err := s.db.Exec(`INSERT INTO session_deliveries (job_id, session_id, cwd, recorded_at, line, due_at) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(job_id) DO NOTHING`, key, sessionID, cwd, now.Unix(), line, now.Unix())
+	result, err := s.db.Exec(`INSERT INTO session_deliveries (job_id, session_id, cwd, recorded_at, line, due_at)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO NOTHING`, key, sessionID, cwd, now.Unix(), line, now.Unix())
 	if err != nil {
-		return fmt.Errorf("session notice: %w", err)
+		return false, fmt.Errorf("session notice: %w", err)
 	}
-	return nil
+	inserted, err := result.RowsAffected()
+	return inserted == 1, err
 }
 
 func unixOrZero(v sql.NullInt64) time.Time {

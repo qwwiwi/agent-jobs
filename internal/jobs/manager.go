@@ -102,6 +102,8 @@ type Manager struct {
 	// waits for it.
 	prefetching atomic.Bool
 	prefetchWG  sync.WaitGroup
+	landWorkers sync.Map
+	landWG      sync.WaitGroup
 	// sinking is set while the daemon's background sink run (deliverSinksInBackground) is on; sinkWG
 	// waits for it, sinkStop keeps it from claiming more lines (WaitNotifySinks).
 	sinking  atomic.Bool

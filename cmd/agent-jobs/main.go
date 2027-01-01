@@ -149,6 +149,7 @@ const usage = `usage: agent-jobs <command> [flags]
                                            must be REV before and after, own process group killed
                                            on timeout (exit 124) and after the command, TELEGRAM_*
                                            dropped; the last stdout line is always exit=N
+  land       enqueue|status|retry|stop   land a single reviewed branch through the daemon
   intentions --agent A [--status open|done|dropped] [--json]
                                            the agent's own goals (intention_* MCP tools), oldest first
   milestones --agent A [--status S] [--repo R] [--checklist-id ID] [--updated-since T] [--tree] [--json]
@@ -329,6 +330,8 @@ func main() {
 			os.Exit(cmdGateRun(args[1:], os.Stdout, os.Stderr))
 		}
 		err = cmdGate(args)
+	case "land":
+		err = cmdLand(args)
 	case "intentions":
 		err = cmdIntentions(args)
 	case "milestones":
@@ -1723,6 +1726,7 @@ func cmdDaemon(args []string) error {
 		if err := m.Tick(); err != nil {
 			m.Log.Printf("tick: %v", err)
 		}
+		m.StartLand(ctx)
 		if !minute {
 			return // the daily run and the heartbeat keep the minute's cadence
 		}
@@ -1741,6 +1745,7 @@ func cmdDaemon(args []string) error {
 	// in progress stops between jobs (ctx) and is waited for before the store closes.
 	m.Log.Printf("daemon stopping; running jobs keep running")
 	m.WaitDaily()
+	m.WaitLand()
 	m.WaitHeartbeat()
 	m.WaitWatcher()
 	m.WaitNotifySinks()

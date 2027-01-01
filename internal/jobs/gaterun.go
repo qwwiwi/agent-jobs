@@ -62,6 +62,7 @@ type GateRun struct {
 	Dir      string        // the git work tree the command runs in
 	Head     string        // the commit HEAD must be at (any revision git resolves, compared as full ids); required
 	Argv     []string      // the command and its arguments (no shell)
+	LockRepo string        // source work tree for locking when Dir is an isolated checkout
 	Timeout  time.Duration // the command's limit; 0 = GateTimeoutEnvVar of Env, else DefaultGateTimeout
 	LockPath string        // tests only: another lock file; "" (every real caller, the CLI has no flag) = GateLockPath()
 	LockWait time.Duration // how long to wait for the lock; 0 = DefaultGateLockWait
@@ -204,9 +205,13 @@ func RunGate(ctx context.Context, g GateRun) (code int) {
 			fmt.Fprintf(g.Stderr, "gate: result not recorded in %s: %v\n", GateResultsFile, err)
 		}
 	}()
+	lockRepo := g.LockRepo
+	if lockRepo == "" {
+		lockRepo = g.Dir
+	}
 	lease, err := acquireGateLock(ctx, gateLockReq{path: g.LockPath, wait: g.LockWait, job: job,
 		detail: gateHolderDetail(g, ""), notes: g.Stderr, waits: newGateWaitRecorder(gateJobDir(g.Env, job)),
-		repo: gateRepoKey(g.Dir), slots: g.MaxParallel})
+		repo: gateRepoKey(lockRepo), slots: g.MaxParallel})
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintf(g.Stderr, "gate: stopped while waiting for the gate lock %s\n", g.LockPath)

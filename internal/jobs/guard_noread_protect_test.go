@@ -37,12 +37,19 @@ func TestJobGuardRefusesChecklistLocksWithProtectedPaths(t *testing.T) {
 	for _, g := range reNoRead.FindAllStringSubmatch(hook, -1) {
 		cfg.NoRead = append(cfg.NoRead, g[1])
 	}
-	if len(cfg.NoRead) != 1 || cfg.NoRead[0] != locks {
-		t.Fatalf("hook --no-read = %v, want [%s]", cfg.NoRead, locks)
+	if len(cfg.NoRead) != 2 || cfg.NoRead[0] != locks || cfg.NoRead[1] != m.LandLockDir() {
+		t.Fatalf("hook --no-read = %v, want [%s %s]", cfg.NoRead, locks, m.LandLockDir())
 	}
 	gc := filepath.Join(dir, gitConfigFile)
 	if !strings.Contains(hook, "--protect "+shellQuote(gc)) {
 		t.Fatalf("hook does not protect %s: %s", gc, hook)
+	}
+	landLock := filepath.Join(m.LandLockDir(), "target.lock")
+	if r := guard.CheckFileRead("Read", landLock, "", cfg); r == "" {
+		t.Error("Read of a landing lock allowed")
+	}
+	if r := guard.Check("flock "+shellQuote(landLock)+" true", cfg); r == "" {
+		t.Error("flock of a landing lock allowed")
 	}
 	ql, qg := shellQuote(lock), shellQuote(gc)
 	combined := []string{

@@ -239,8 +239,8 @@ func (m *Manager) guardCommand(jobID, readOnly string, extraProtected, extraNoRe
 		for _, p := range append(append(m.ProtectedPaths(), m.jobOwnProtected(jobID)...), extraProtected...) {
 			parts = append(parts, "--protect", shellQuote(p))
 		}
-		// The checklist locks are shared by every agent: a job neither reads nor writes there.
-		parts = append(parts, "--no-read", shellQuote(m.ChecklistLockDir()))
+		// Jobs cannot access checklist or landing locks.
+		parts = append(parts, "--no-read", shellQuote(m.ChecklistLockDir()), "--no-read", shellQuote(m.LandLockDir()))
 		if o := m.Config().Providers.OpenRouter; o != nil {
 			// The OpenRouter key file (issue #136): only the wrapper reads it, before claude starts.
 			parts = append(parts, "--no-read", shellQuote(o.KeyFile))
@@ -276,7 +276,7 @@ func (m *Manager) Settings(kind string, gitDirs ...string) map[string]any {
 // brief/BRIEF.md and brief/CHECKLIST.md (briefProtected).
 func (m *Manager) JobSettings(j *store.Job, gitDirs ...string) map[string]any {
 	protected := append(append(m.skillProtected(j), m.sessionProtected(j)...), m.briefProtected(j)...)
-	protected = append(protected, m.ChecklistLockDir())
+	protected = append(protected, m.ChecklistLockDir(), m.LandLockDir())
 	protected = append(protected, m.pluginProtected(j)...)
 	if j.AffectedProfileVersion != "" {
 		protected = append(protected, filepath.Join(m.JobDir(j.ID), affectedSettingsFile))
@@ -564,7 +564,7 @@ func (m *Manager) buildPrompt(j *store.Job, ownerRules string, cards []Card, not
 		}
 		var withheld []string
 		if j.Kind == KindJudge {
-			if _, _, withheld, err = judgeTree(j.Gate.Repo, j.Gate.SHA, skipInJudgeTree); err != nil {
+			if _, _, withheld, err = judgeTree(j.Gate.CommitRepo(), j.Gate.SHA, skipInJudgeTree); err != nil {
 				return "", fmt.Errorf("judge: list the files at %s: %w", j.Gate.SHA, err)
 			}
 		}
@@ -730,7 +730,7 @@ func (m *Manager) prepare(j *store.Job, token, dir string, promptConfig ...Confi
 			if j.Gate == nil {
 				return fmt.Errorf("judge job %s has no gate input", j.ID)
 			}
-			if err := materializeTree(j.Gate.Repo, j.Gate.SHA, work, skipInJudgeTree); err != nil {
+			if err := materializeTree(j.Gate.CommitRepo(), j.Gate.SHA, work, skipInJudgeTree); err != nil {
 				return fmt.Errorf("judge: copy the files at %s: %w", j.Gate.SHA, err)
 			}
 		}

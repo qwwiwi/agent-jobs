@@ -122,7 +122,11 @@ const maxReleaseReason = 160
 // repository's passes for the sha, so the latest run decides. A pass whose record cannot be stored is an
 // error: the hook would not see it.
 func (m *Manager) ReleaseCheck(repo, sha string) (*ReleaseCheckResult, error) {
-	out, err := m.releaseCheck(repo, sha)
+	return m.recordReleaseCheck(repo, sha, "")
+}
+
+func (m *Manager) recordReleaseCheck(repo, sha, objects string) (*ReleaseCheckResult, error) {
+	out, err := m.releaseCheckAt(repo, sha, objects)
 	if err != nil {
 		return nil, err
 	}
@@ -148,12 +152,19 @@ func (m *Manager) ReleaseCheck(repo, sha string) (*ReleaseCheckResult, error) {
 
 // releaseCheck computes release_check without writing anything.
 func (m *Manager) releaseCheck(repo, sha string) (*ReleaseCheckResult, error) {
+	return m.releaseCheckAt(repo, sha, "")
+}
+
+func (m *Manager) releaseCheckAt(repo, sha, objects string) (*ReleaseCheckResult, error) {
 	top, main, err := ChecklistRepo(repo)
 	if err != nil {
 		return nil, err
 	}
 	sha = strings.TrimSpace(sha)
-	if err := CheckCommit(main, sha); err != nil {
+	if objects == "" {
+		objects = main
+	}
+	if err := CheckCommit(objects, sha); err != nil {
 		return nil, fmt.Errorf("release_check: %w", err)
 	}
 	out := &ReleaseCheckResult{Repo: main, SHA: sha, Requirements: []ReleaseRequirement{}, FeatureJobs: []ReleaseFeatureJob{},

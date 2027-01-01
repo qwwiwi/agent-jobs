@@ -25,11 +25,21 @@ type GateInput struct {
 	BriefSHA256     string `json:"brief_sha256"`
 	// SHA is the commit the judge checks (judge only).
 	SHA string `json:"sha,omitempty"`
+	// ObjectRepo is the detached integration object store for land judges.
+	ObjectRepo string `json:"object_repo,omitempty"`
 	// Brief is BRIEF.md in full (with ## Additions), redacted.
 	Brief string    `json:"brief"`
 	Rows  []GateRow `json:"rows"`
 	Live  []string  `json:"live"`
 	At    time.Time `json:"at"`
+}
+
+// CommitRepo supplies the immutable tree and preserves the original evidence key.
+func (g *GateInput) CommitRepo() string {
+	if g.ObjectRepo != "" {
+		return g.ObjectRepo
+	}
+	return g.Repo
 }
 
 // GateRow is one checklist row as a gate job is given it: ID, brief quote, contract and rationale.

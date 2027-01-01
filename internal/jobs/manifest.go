@@ -141,14 +141,14 @@ func manifestStep(ctx context.Context, jobDir, token string, st *store.Store, id
 	}
 	// The script must be a regular file blob at exactly its path at the sha (not a link, not below a
 	// linked directory, not a submodule), read from the tree, never from what a checkout resolves.
-	mode, err := manifestScriptAt(g.Repo, g.SHA)
+	mode, err := manifestScriptAt(g.CommitRepo(), g.SHA)
 	if err != nil {
 		return failClean("%v: the judge needs the repository's manifest-check (F6)", err)
 	}
 	if err := os.Mkdir(checkout, 0o700); err != nil {
 		return failClean("%v", err)
 	}
-	if err := materializeTree(g.Repo, g.SHA, checkout, nil); err != nil {
+	if err := materializeTree(g.CommitRepo(), g.SHA, checkout, nil); err != nil {
 		return failClean("copy the tree at %s: %v", g.SHA, err)
 	}
 	if err := realFileBelow(checkout, ManifestScript); err != nil {
@@ -434,7 +434,7 @@ func (m *Manager) ManifestCheckWarnings(j *store.Job) []string {
 		out = append(out, "acceptance_allowed is off in config.json: the judge's manifest-check step cannot run, so the job "+
 			"will fail before the judge starts and nothing will be recorded")
 	}
-	if _, err := manifestScriptAt(j.Gate.Repo, j.Gate.SHA); err != nil {
+	if _, err := manifestScriptAt(j.Gate.CommitRepo(), j.Gate.SHA); err != nil {
 		out = append(out, fmt.Sprintf("%s is not a regular file at %s: the job will fail before the judge starts and nothing will be "+
 			"recorded (examples/manifest-check in agent-jobs is a reference)", ManifestScript, shortSHA(j.Gate.SHA)))
 	}

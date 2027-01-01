@@ -104,6 +104,10 @@ type GateRequest struct {
 // check and the briefing run on the checklist as it is (approved or not, a draft); the judge needs the repository's latest
 // approved checklist and a full commit id of the repository.
 func (m *Manager) StartGate(r GateRequest) (*store.Job, error) {
+	return m.startGate(r, "", "")
+}
+
+func (m *Manager) startGate(r GateRequest, objects, key string) (*store.Job, error) {
 	if !IsGateKind(r.Kind) {
 		return nil, fmt.Errorf("kind %q is not a gate kind (%s)", r.Kind, strings.Join(GateKinds, "|"))
 	}
@@ -151,7 +155,11 @@ func (m *Manager) StartGate(r GateRequest) (*store.Job, error) {
 		if !approved {
 			return nil, fmt.Errorf("judge: checklist %s version %d is not approved (%s): the judge checks an approved checklist", c.ID, c.Version, reason)
 		}
-		if err := CheckCommit(main, sha); err != nil {
+		commitRepo := main
+		if objects != "" {
+			commitRepo = objects
+		}
+		if err := CheckCommit(commitRepo, sha); err != nil {
 			return nil, fmt.Errorf("judge: %w", err)
 		}
 	default:
@@ -160,7 +168,7 @@ func (m *Manager) StartGate(r GateRequest) (*store.Job, error) {
 		}
 	}
 	brief, _ := Redact(string(f.Brief))
-	g := &store.GateInput{Repo: main, Top: top, GitCommonDir: common, ChecklistID: c.ID, Version: c.Version,
+	g := &store.GateInput{Repo: main, Top: top, GitCommonDir: common, ObjectRepo: objects, ChecklistID: c.ID, Version: c.Version,
 		ChecklistSHA256: hash, BriefSHA256: checklist.SHA256Hex(f.Brief), SHA: sha, Brief: brief, Live: c.LiveIDs(), At: m.Now().UTC()}
 	if g.Live == nil {
 		g.Live = []string{}
@@ -182,7 +190,7 @@ func (m *Manager) StartGate(r GateRequest) (*store.Job, error) {
 	return m.Enqueue(StartRequest{
 		Title: title, Kind: r.Kind, Brief: gateBriefLine(r.Kind, g), Model: r.Model, Complexity: r.Complexity,
 		Runner: r.Runner, ReasoningEffort: r.ReasoningEffort, MaxTurns: r.MaxTurns, MaxBudgetUSD: r.MaxBudgetUSD,
-		TimeoutMinutes: r.TimeoutMinutes, Gate: g,
+		TimeoutMinutes: r.TimeoutMinutes, Gate: g, IdemKey: key,
 	})
 }
 
@@ -343,7 +351,7 @@ func gateNoRead(j *store.Job) []string {
 		return nil
 	}
 	var out []string
-	for _, p := range []string{j.Gate.Top, j.Gate.Repo, j.Gate.GitCommonDir} {
+	for _, p := range []string{j.Gate.Top, j.Gate.Repo, j.Gate.GitCommonDir, j.Gate.ObjectRepo} {
 		if p == "" || slices.Contains(out, p) {
 			continue
 		}

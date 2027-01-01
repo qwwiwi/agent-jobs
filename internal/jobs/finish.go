@@ -397,7 +397,21 @@ func (m *Manager) notifyPending() error {
 	}
 	// A fix whose control review could not be linked waits: the next tick links the same child by its
 	// key, and only then does its line (which names the child) go out.
-	jobs = slices.DeleteFunc(jobs, func(j *store.Job) bool { return unrecorded[j.ID] })
+	deliver := jobs[:0]
+	for _, j := range jobs {
+		if unrecorded[j.ID] {
+			continue
+		}
+		if isLandJudge(j) {
+			// A landing owns notification for its internal judge.
+			if err := m.Store.MarkNotified(j.ID, m.Now()); err != nil {
+				return err
+			}
+			continue
+		}
+		deliver = append(deliver, j)
+	}
+	jobs = deliver
 	if len(jobs) == 0 {
 		return nil
 	}
