@@ -8,7 +8,7 @@ the user's platform and installs it only when it matches the pin.
 ## Building a release
 
 ```bash
-scripts/release-build.sh --version v1.0.0
+scripts/release-build.sh --version v1.1.0
 ```
 
 This builds `cmd/agent-jobs` for linux and darwin, amd64 and arm64, and writes:
@@ -32,7 +32,7 @@ rebuilds to the same bytes.
 Anyone can check a release against its source:
 
 ```bash
-git checkout v1.0.0
+git checkout v1.1.0
 scripts/release-build.sh --verify   # rebuilds in a temporary directory, compares, changes nothing
 ```
 

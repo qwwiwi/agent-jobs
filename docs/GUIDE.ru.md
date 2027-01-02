@@ -248,8 +248,8 @@ CLI: `agent-jobs start --kind fix --repo ... --review <id ревью-джобы>
 
 В `checks` задаются команды массивами из имени программы и аргументов, с лимитом
 `timeout_seconds`. Они запускаются из корня worktree. В `paths` укажите glob-шаблоны
-путей и имена проверок, в `groups` — группы шаблонов с дополнительными проверками
-соседних пакетов. Каждый неизвестный путь расширяет выбор проверками из `default`.
+путей и имена проверок; все совпавшие правила складываются, поэтому соседние пакеты
+добавляйте отдельными правилами. Каждый неизвестный путь расширяет выбор проверками из `default`.
 Шаблоны относительны корню, разделитель — `/`. Сегмент `**` соответствует любому
 числу каталогов, а `*`, `?` и классы символов работают внутри сегмента. При
 переименовании учитываются оба имени. В профиле может быть до 32 проверок с общим
@@ -804,7 +804,7 @@ CLI читает то же: `agent-jobs gate slicing --agent A --repo PATH [--ch
 **Сборка и проверка**
 
 ```bash
-go build -ldflags "-X main.version=v1.0.0" -o ~/.local/bin/agent-jobs ./cmd/agent-jobs
+go build -ldflags "-X main.version=v1.1.0" -o ~/.local/bin/agent-jobs ./cmd/agent-jobs
 git config core.hooksPath .githooks   # один раз на клон: pre-push запускает scripts/check.sh
 scripts/check.sh                       # plugin manifests, gofmt, go vet, go test
 ```
