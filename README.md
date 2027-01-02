@@ -160,7 +160,7 @@ Independent tasks run in parallel, and a task whose dependency is not done waits
 
 Jobs give the main agent hands. What it may decide alone is set by its rules file.
 
-- **Rules:** [autonomous-claude-md](https://github.com/qwwiwi/autonomous-claude-md) is a `CLAUDE.md` template with placeholders (in Russian): what the agent does alone, what needs the owner's yes, how it checks work before saying "done".
+- **Rules:** [public-architecture-claude-code](https://github.com/qwwiwi/public-architecture-claude-code) (in Russian) installs a `CLAUDE.md` with rules, command checks and memory: what the agent does alone, what needs the owner's yes, how it checks work before saying "done".
 - **Telegram:** [dashi-plugin-claude-code](https://github.com/qwwiwi/dashi-plugin-claude-code) lets you talk to the agent from your phone.
 - **Heavy tests and builds:** [server-rent](https://github.com/qwwiwi/server-rent) rents a server for the length of one run.
 
@@ -188,6 +188,17 @@ Jobs give the main agent hands. What it may decide alone is set by its rules fil
 You can still build from source and connect the service, the tools and tmux yourself. This needs Go 1.27: see [guide, Install and configure](docs/GUIDE.md#install-and-configure).
 
 Already have a hand install and added the plugin? Then the hooks run twice. `/agent-jobs:doctor` lists the duplicates and offers to remove them.
+
+## The four repositories together
+
+Our own Claude Code setup has four parts. Each one installs separately and works without the others.
+
+| Repository | What it gives | When you need it |
+|---|---|---|
+| [public-architecture-claude-code](https://github.com/qwwiwi/public-architecture-claude-code) | The agent's rules, command checks and file memory (in Russian) | Start here: it works on its own |
+| **agent-jobs** (you are here) | Long tasks in the background, with a report at the end | When waiting in the chat gets in the way |
+| [dashi-plugin-claude-code](https://github.com/qwwiwi/dashi-plugin-claude-code) | Talking to the agent in Telegram | When you want to write from your phone |
+| [public-gbrain-agentos](https://github.com/qwwiwi/public-gbrain-agentos) | Shared memory for several agents, on your own server (in Russian) | When you have more than one agent |
 
 ## Documentation
 
